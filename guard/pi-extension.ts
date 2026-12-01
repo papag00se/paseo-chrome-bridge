@@ -1,7 +1,7 @@
 // Loaded explicitly by the Paseo Pi launcher. Metadata checks only.
-const required = ['web_search','web_fetch','web_snapshot','web_click','web_type','web_key','web_wait','web_screenshot'];
+const requiredControls = ['web_snapshot','web_click','web_type','web_key','web_wait','web_screenshot'];
 // Paseo's built-in browser tools (paseo_browser_*) open a separate Chromium
-// without the user's cookies; only the Chrome Bridge web_* tools are allowed.
+// without the user's cookies; interactive browsing belongs to Chrome Bridge.
 const banned = /(^|[^a-z0-9])(?:cua_repl|node_repl)(?:[^a-z0-9]|$)|unified-computer-use|(^|[^a-z0-9])(?:paseo_)?browser_[a-z_]+/i;
 export default function (pi: any) {
   function inspect() {
@@ -9,7 +9,12 @@ export default function (pi: any) {
     const bad = tools.filter((t: any) => t.exposure !== 'hidden' && banned.test(JSON.stringify({name:t.name,source:t.sourceInfo})));
     if (bad.length) throw new Error(`Banned integration present: ${bad.map((t: any) => t.name).join(', ')}`);
     const active = new Set(pi.getActiveTools());
-    const missing = required.filter(name => !active.has(name));
+    // Public pi-web tools have the same legacy names. Only the extension that
+    // registered web_snapshot may satisfy the bridge inventory, in either mode.
+    const bridgePath = tools.find((t: any) => t.name === 'web_snapshot')?.sourceInfo?.path;
+    const bridge = new Set(tools.filter((t: any) => bridgePath && t.sourceInfo?.path === bridgePath && active.has(t.name)).map((t: any) => t.name));
+    const prefix = bridge.has('chrome_fetch') || bridge.has('chrome_search') ? 'chrome' : 'web';
+    const missing = [...requiredControls, `${prefix}_search`, `${prefix}_fetch`].filter(name => !bridge.has(name));
     if (missing.length) throw new Error(`Chrome Bridge tools missing or inactive: ${missing.join(', ')}`);
     return [...active];
   }

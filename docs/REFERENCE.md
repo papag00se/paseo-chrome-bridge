@@ -136,6 +136,8 @@ gateway. Use this global path because Paseo supplies its own temporary
 checkout's actual path. Restart the agent session (or `/reload` in Pi) after
 editing MCP config—servers are read at session start.
 
+**Pi with pi-web:** Install the public web tools with `pi install npm:@boti-ormandi/pi-web`. To keep the Chrome route available without taking those names, add a `web` entry in `~/.pi/agent/mcp.json` with the same `command` and `args` as above, appending `"--pi-web-companion"` to `args`. The Pi adapter merges it with the shared entry; other clients keep their existing names. In this mode `web_search` and `web_fetch` are public pi-web tools. `chrome_search` and `chrome_fetch` use the real Chrome session, and `web_snapshot` and other interaction tools keep their names. Send private URLs directly to `chrome_fetch`, not to pi-web. Reload Pi after making the change.
+
 The MCP server honors `BRIDGE_PORT` / `BRIDGE_TOKEN` environment variables if
 you changed the defaults. `web_search` maps to the bridge `search` method;
 `web_fetch` maps to the bridge's atomic `fetch` method (navigate plus rendered

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// MCP stdio server that presents the chrome-bridge as `web_search` and
-// `web_fetch` tools. Agents already know these names, so they reach for the
-// bridge without any prompting.
+// MCP stdio server for the user's Chrome session. In companion mode, public
+// web_search and web_fetch belong to the host's native search extension.
 //
 // Requires the bridge (bridge/server.mjs) to be running and the companion
 // Chrome extension to be connected.
@@ -111,6 +110,7 @@ function errorResult(err) {
 }
 
 const server = new McpServer({ name: "chrome-bridge", version: VERSION });
+const piWebCompanion = process.argv.slice(2).includes("--pi-web-companion");
 
 server.registerTool(
   "web_profile",
@@ -126,13 +126,14 @@ server.registerTool(
 );
 
 server.registerTool(
-  "web_search",
+  piWebCompanion ? "chrome_search" : "web_search",
   {
-    title: "Web search",
+    title: piWebCompanion ? "Search in Chrome" : "Web search",
     description:
       "Search the web using the user's real, logged-in Chrome browser (real cookies, IP, and " +
       "fingerprint, human-paced typing). Returns ranked results with titles, URLs, and snippets. " +
-      "Use this whenever you need current information from the web. Google searches are " +
+      (piWebCompanion ? "Use only when the search needs the user's browser session. " : "Use this whenever you need current information from the web. ") +
+      "Google searches are " +
       "spaced out across all agents: a RATE_LIMITED result says how many seconds to wait " +
       "before retrying the same call.",
     inputSchema: {
@@ -162,13 +163,13 @@ server.registerTool(
 );
 
 server.registerTool(
-  "web_fetch",
+  piWebCompanion ? "chrome_fetch" : "web_fetch",
   {
-    title: "Web fetch",
+    title: piWebCompanion ? "Open in Chrome" : "Web fetch",
     description:
       "Fetch a URL using the user's real, logged-in Chrome browser and return the rendered page " +
-      "text and links. Works on pages that need JavaScript or the user's login session. Use this " +
-      "to read a specific web page. For logged-in apps use web_snapshot to inspect the existing " +
+      "text and links. Use when the page needs the user's login or a rendered browser. " +
+      "For logged-in apps use web_snapshot to inspect the existing " +
       "page without reloading, web_screenshot to see it, and web_click to navigate controls. " +
       "Your calls run in order in your own browser tab.",
     inputSchema: {

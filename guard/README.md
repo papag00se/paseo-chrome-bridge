@@ -94,7 +94,7 @@ this is a separate launch path and a separately tested guard.
 Before forwarding prompt, steer, follow_up, compact, or bash requests, the
 Pi gateway checks that its inventory command is registered, then obtains the
 actual Pi tool inventory through that command.
-The inventory requires all eight `web_*` tools to be active and rejects
+The inventory requires all eight Chrome Bridge tools to be active. With `--pi-web-companion`, the bridge search and fetch are named `chrome_search` and `chrome_fetch`; public pi-web tools cannot stand in for missing bridge tools. The inventory rejects
 callable `cua_repl`/`node_repl` tools or unified-computer-use source metadata.
 Missing guard extension, missing tools, and unknown or timed-out inventory
 results reject the work with `CHROME_BRIDGE_GUARD`.
