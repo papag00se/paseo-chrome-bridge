@@ -7,9 +7,9 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.14.0",
-    "@getpaseo/plugin": "0.14.0",
-    "@getpaseo/protocol": "0.14.0",
+    "@getpaseo/client": "0.18.2",
+    "@getpaseo/plugin": "0.18.2",
+    "@getpaseo/protocol": "0.18.2",
     "@tanstack/react-query": "5.102.8",
     "@types/node": "22.20.1",
     "@types/react": "19.2.18",
