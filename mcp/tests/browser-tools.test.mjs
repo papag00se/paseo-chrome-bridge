@@ -70,6 +70,7 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
   const calls = [];
   const sessionLinks = [];
   let rateLimited = false;
+  let timedOut = false;
   const bridge = http.createServer(async (req, res) => {
     if (req.url.startsWith("/session")) {
       sessionLinks.push(new URL(req.url, "http://x").searchParams.get("id"));
@@ -84,6 +85,10 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
     if (rateLimited) {
       res.writeHead(429, { "content-type": "application/json", "retry-after": "23" });
       return res.end(JSON.stringify({ ok: false, error: "RATE_LIMITED", retryAfterMs: 22_400 }));
+    }
+    if (timedOut) {
+      res.writeHead(504, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ ok: false, error: "extension_timeout" }));
     }
     let result = { received: request.method };
     if (request.method === "profiles") result = { profiles: ["papa.goose@koralabs.io", "other@example.com"], selected: null };
@@ -108,7 +113,7 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(t => t.name).sort(), ["web_search", "web_fetch", "web_snapshot", "web_click", "web_type", "web_fill", "web_select", "web_focus", "web_scroll", "web_key", "web_wait", "web_screenshot", "web_profile"].sort());
+    assert.deepEqual(tools.map(t => t.name).sort(), ["web_search", "web_fetch", "web_snapshot", "web_click", "web_upload", "web_type", "web_fill", "web_select", "web_focus", "web_scroll", "web_key", "web_wait", "web_screenshot", "web_profile", "web_dialog_status", "web_dialog_handle"].sort());
     const profiles = await client.callTool({ name: "web_profile", arguments: {} });
     assert.deepEqual(JSON.parse(profiles.content[0].text), { profiles: ["papa.goose@koralabs.io", "other@example.com"], selected: null });
     const selected = await client.callTool({ name: "web_profile", arguments: { profile: "papa.goose@koralabs.io" } });
@@ -133,6 +138,15 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
       assert.equal(invalid.isError, true);
     }
     assert.equal(calls.length, beforeInvalidClick);
+    const fixture = fileURLToPath(new URL('./browser-tools.test.mjs', import.meta.url));
+    await client.callTool({name: 'web_upload', arguments: {selector: '#upload', path: fixture}});
+    assert.deepEqual(calls.at(-1), {method: 'upload', params: {selector: '#upload', path: fixture}, session});
+    const beforeInvalidUpload = calls.length;
+    for (const invalidPath of ['relative.txt', '/definitely-not-a-real-file', '/']) {
+      const invalid = await client.callTool({name: 'web_upload', arguments: {selector: '#upload', path: invalidPath}});
+      assert.equal(invalid.isError, true);
+    }
+    assert.equal(calls.length, beforeInvalidUpload);
     await client.callTool({name: 'web_scroll', arguments: {selector: '#list', deltaY: 200}});
     assert.equal(calls.at(-1).method, 'scroll');
     assert.deepEqual(calls.at(-1).params, {selector: '#list', deltaX: 0, deltaY: 200});
@@ -158,6 +172,15 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
     assert.deepEqual(calls.at(-1).params, {key: 'a', modifiers: ['Control'], repeat: 1});
     await client.callTool({name: 'web_focus', arguments: {}});
     assert.equal(calls.at(-1).method, 'focus');
+    await client.callTool({name: 'web_dialog_status', arguments: {}});
+    assert.equal(calls.at(-1).method, 'dialog_status');
+    await client.callTool({name: 'web_dialog_handle', arguments: {id: '1', decision: 'cancel'}});
+    assert.deepEqual(calls.at(-1), {method: 'dialog_handle', params: {id: '1', decision: 'cancel'}, session});
+    const beforeInvalidDialog = calls.length;
+    for (const args of [{id: '1'}, {id: '1', decision: 'leave'}, {decision: 'accept'}]) {
+      assert.equal((await client.callTool({name: 'web_dialog_handle', arguments: args})).isError, true);
+    }
+    assert.equal(calls.length, beforeInvalidDialog);
     const image = await client.callTool({ name: "web_screenshot", arguments: {} });
     assert.deepEqual(image.content[0], { type: "image", mimeType: "image/png", data: png });
     const wait = await client.callTool({ name: "web_wait", arguments: { text: "Ready", timeoutMs: 10 } });
@@ -165,6 +188,20 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
     const missing = await client.callTool({ name: "web_click", arguments: { selector: "#missing" } });
     assert.equal(missing.isError, true);
     assert.match(missing.content[0].text, /selector_not_found/);
+    timedOut = true;
+    for (const call of [{name: 'web_fetch', arguments: {url: 'https://example.test'}}, {name: 'web_snapshot', arguments: {}}]) {
+      const timeout = await client.callTool(call);
+      assert.equal(timeout.isError, true);
+      assert.match(timeout.content[0].text, /extension_timeout/);
+      assert.match(timeout.content[0].text, /web_dialog_status/);
+      assert.match(timeout.content[0].text, /web_dialog_handle/);
+      assert.match(timeout.content[0].text, /cancel preserves the page/);
+      assert.match(timeout.content[0].text, /null status does not rule out/);
+      assert.match(timeout.content[0].text, /verify before repeating/);
+    }
+    timedOut = false;
+    await client.callTool({name: 'web_dialog_status', arguments: {}});
+    assert.equal(calls.at(-1).method, 'dialog_status');
     assert.ok(calls.every(call => call.session === session));
     assert.deepEqual(sessionLinks, [session]); // one held connection for the agent's lifetime
     rateLimited = true;

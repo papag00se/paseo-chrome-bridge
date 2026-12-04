@@ -105,6 +105,12 @@ function errorResult(err) {
       "Google searches from every agent share the user's real browser, so they are spaced out " +
       `to look like one person searching. Wait ${seconds} seconds (for example run \`sleep ${seconds}\`), ` +
       "then call this same tool again with the same arguments. Do not give up on the search.";
+  } else if (/extension_timeout|bridge rpc ".*" timed out/.test(message)) {
+    message += " A JavaScript dialog may be blocking the tab. Before retrying or making another ordinary browser call, " +
+      "call web_dialog_status. If it reports a dialog, use its ID with web_dialog_handle and an explicit decision. " +
+      "For beforeunload, cancel preserves the page; accept only when leaving is authorized and any work is saved. " +
+      "A null status does not rule out a dialog that was not observed; inspect or ask if uncertain. " +
+      "The timed-out action may already have succeeded; verify before repeating it.";
   }
   return { content: [{ type: "text", text: message }], isError: true };
 }
@@ -171,6 +177,7 @@ server.registerTool(
       "text and links. Use when the page needs the user's login or a rendered browser. " +
       "For logged-in apps use web_snapshot to inspect the existing " +
       "page without reloading, web_screenshot to see it, and web_click to navigate controls. " +
+      "If navigation or a browser call times out, check web_dialog_status before retrying; a Leave site? dialog may be blocking the tab. " +
       "Your calls run in order in your own browser tab.",
     inputSchema: {
       url: z.string().url().describe("The URL to fetch"),
