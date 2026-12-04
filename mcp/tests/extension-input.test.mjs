@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from '@playwright/test';
 
 const source = await readFile(new URL('../../extension/background.js', import.meta.url), 'utf8');
@@ -12,13 +14,15 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
   const calls = [];
   const tabs = new Set();
   let nextTab = firstTab;
+  let onEvent = () => {};
   const chrome = {
     runtime: {},
     debugger: {
       onDetach: { addListener() {} },
+      onEvent: { addListener(listener) { onEvent = listener; } },
       attach(target, version, cb) { calls.push(['attach', target]); cb(); },
       sendCommand(target, method, params, cb) {
-        calls.push([method, target]);
+        calls.push([method, target, structuredClone(params)]);
         const result = failFocus && method === 'Emulation.setFocusEmulationEnabled'
           ? Promise.reject(new Error('focus unavailable')) : session.send(method, params);
         result.then(cb, err => {
@@ -44,11 +48,14 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
     windows: { async update(id, options) { assert.ok(allowFocus, 'must not focus a window'); calls.push(['focusWindow', {id, ...options}]); } },
     alarms: { create() {}, onAlarm: { addListener() {} } },
   };
-  const context = vm.createContext({ chrome, setTimeout, clearTimeout,
+  const context = vm.createContext({ chrome, crypto: globalThis.crypto, setTimeout, clearTimeout,
     WebSocket: class { static CONNECTING = 0; static OPEN = 1; readyState = 0; },
   });
   vm.runInContext(source, context);
-  return { run: expression => vm.runInContext(expression, context), calls, tabs };
+  session.on?.('Page.javascriptDialogOpening', params => onEvent({tabId: firstTab}, 'Page.javascriptDialogOpening', params));
+  session.on?.('Page.javascriptDialogClosed', params => onEvent({tabId: firstTab}, 'Page.javascriptDialogClosed', params));
+  session.on?.('Page.fileChooserOpened', params => onEvent({tabId: firstTab}, 'Page.fileChooserOpened', params));
+  return { run: expression => vm.runInContext(expression, context), calls, tabs, event: (...args) => onEvent(...args) };
 }
 
 test('extension trusted input stays on its target without activating the foreground tab', async () => {
@@ -78,6 +85,31 @@ test('extension trusted input stays on its target without activating the foregro
     assert.equal(ext.calls.filter(([method]) => method === 'Emulation.setFocusEmulationEnabled').length, 3);
     await session.detach();
   } finally { await browser.close(); }
+});
+
+test('file upload intercepts only the selected chooser and delivers file bytes to the page', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bridge-upload-'));
+  const file = path.join(dir, 'example.txt');
+  await writeFile(file, 'upload fixture');
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<button id="choose" onclick="document.querySelector('#file').click()">Choose</button><input id="file" type="file" hidden><input id="other" type="file" hidden><script>
+      window.changes = []; document.querySelector('#file').onchange = async e => changes.push({trusted:e.isTrusted,name:e.target.files[0].name,content:await e.target.files[0].text()});
+    </script>`);
+    const session = await page.context().newCDPSession(page);
+    const ext = extension(session);
+    const result = await ext.run(`dispatch('upload', {selector:'#choose', path:${JSON.stringify(file)}}, 'agent-a')`);
+    assert.equal(result.selected, true);
+    await page.waitForFunction(() => changes.length === 1);
+    assert.deepEqual(await page.evaluate(() => changes), [{trusted:true,name:'example.txt',content:'upload fixture'}]);
+    assert.equal(await page.locator('#other').evaluate(el => el.files.length), 0);
+    assert.deepEqual(ext.calls.filter(([method]) => method === 'Page.setInterceptFileChooserDialog').map(([, , p]) => p.enabled), [true, false]);
+    await assert.rejects(ext.run(`dispatch('upload', {selector:'#missing', path:${JSON.stringify(file)}}, 'agent-a')`), /selector_not_found/);
+    assert.equal(ext.calls.filter(([method]) => method === 'Page.setInterceptFileChooserDialog').at(-1)[2].enabled, false);
+    await assert.rejects(ext.run(`dispatch('upload', {selector:'#choose', path:'relative'}, 'agent-a')`), /absolute_path/);
+    await session.detach();
+  } finally { await browser.close(); await rm(dir, {recursive:true, force:true}); }
 });
 
 test('native selects commit exactly the intended option once through trusted input', async () => {
@@ -122,7 +154,10 @@ test('field replacement clears rich text and empty values without touching adjac
   try {
     const page = await browser.newPage();
     await page.setContent(`<input id="plain" value="old"><textarea id="history">old history</textarea><div id="rich" contenteditable="true"><h2>Old heading</h2><p>Old paragraph</p></div><input id="other" value="untouched"><input id="password" type="password"><input id="locked" readonly><input id="number" type="number" value="100"><input id="short" maxlength="3" value="old"><select id="native"><option>A</option></select><script>
-      window.inputs = []; document.addEventListener('input', e => inputs.push(e.isTrusted));
+      window.inputs = []; window.pastes = 0;
+      document.addEventListener('input', e => inputs.push({target: e.target.id, trusted: e.isTrusted, type: e.inputType}));
+      document.querySelector('#history').addEventListener('input', e => window.historyState = e.target.value);
+      document.addEventListener('paste', () => pastes++);
     </script>`);
     const session = await page.context().newCDPSession(page);
     const ext = extension(session);
@@ -137,13 +172,65 @@ test('field replacement clears rich text and empty values without touching adjac
     const long = 'Detailed experience. '.repeat(500);
     await ext.run(`dispatch("fill", {selector: "#history", text: ${JSON.stringify(long)}}, "agent-a")`);
     assert.equal(await page.locator('#history').inputValue(), long);
-    await ext.run('dispatch("fill", {selector: "#rich", text: "Replacement only"}, "agent-a")');
-    assert.equal(await page.locator('#rich').innerText(), 'Replacement only');
+    assert.equal(await page.evaluate(() => historyState), long);
+    assert.deepEqual(await page.evaluate(() => inputs.filter(e => e.target === 'history' && e.type === 'insertText')), [{target: 'history', trusted: true, type: 'insertText'}]);
+    assert.equal(await page.evaluate(() => pastes), 0);
+    const richText = 'First paragraph.\n\nSecond paragraph.\n\nFinal paragraph.';
+    const previousCommands = ext.calls.filter(([method]) => method === 'Input.insertText').length;
+    await ext.run(`dispatch("fill", {selector: "#rich", text: ${JSON.stringify(richText)}}, "agent-a")`);
+    // Contenteditable converts newlines into blocks and can emit multiple input
+    // events even though the bridge sends only one insertText command.
+    assert.deepEqual((await page.locator('#rich').innerText()).split(/\n+/), ['First paragraph.', 'Second paragraph.', 'Final paragraph.']);
+    assert.equal(ext.calls.filter(([method]) => method === 'Input.insertText').length, previousCommands + 1);
+    assert.equal(await page.evaluate(() => pastes), 0);
     assert.equal(await page.locator('#other').inputValue(), 'untouched');
-    assert.ok((await page.evaluate(() => inputs)).every(Boolean));
+    assert.ok((await page.evaluate(() => inputs)).every(event => event.trusted));
     await assert.rejects(ext.run('dispatch("fill", {selector: "#password", text: "no"}, "agent-a")'), /password_field_not_allowed/);
     await assert.rejects(ext.run('dispatch("type", {selector: "#native", text: "A"}, "agent-a")'), /use_web_select/);
     await assert.rejects(ext.run('dispatch("fill", {selector: "#locked", text: "no"}, "agent-a")'), /field_not_editable/);
+    await session.detach();
+  } finally { await browser.close(); }
+});
+
+test('replacement handles canceled clearing and reports rejected input', async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<div id="placeholder" contenteditable="true"><span>Example placeholder</span></div><div id="protected" contenteditable="true">Keep this value</div><input id="rejected" value="old"><script>
+      const editor = document.querySelector('#placeholder');
+      window.keys = []; window.editorModel = null;
+      editor.addEventListener('input', e => { if (!editor.querySelector('span')) window.editorModel = [editor.innerText, e.isTrusted]; });
+      editor.addEventListener('keydown', e => {
+        keys.push([e.key, e.isTrusted]);
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          getSelection().collapse(editor.querySelector('span').firstChild, 0);
+        } else if (editor.textContent === 'Example placeholder' && getSelection().isCollapsed) {
+          editor.textContent = '';
+          const range = document.createRange(); range.selectNodeContents(editor);
+          const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+        }
+      });
+      document.querySelector('#protected').addEventListener('keydown', e => e.preventDefault());
+      document.querySelector('#rejected').addEventListener('beforeinput', e => {
+        if (e.inputType === 'insertText') e.preventDefault();
+      });
+    </script>`);
+    const session = await page.context().newCDPSession(page);
+    const ext = extension(session);
+    for (const [command, text] of [['fill', 'https://example.com/story'], ['type', '🚀 ready']]) {
+      await page.locator('#placeholder').evaluate(el => { el.innerHTML = '<span>Example placeholder</span>'; window.keys = []; });
+      await ext.run(`dispatch(${JSON.stringify(command)}, {selector: "#placeholder", text: ${JSON.stringify(text)}, clearFirst: true, perCharMinMs: 0, perCharMaxMs: 0}, "agent-a")`);
+      assert.equal(await page.locator('#placeholder').innerText(), text);
+      assert.deepEqual(await page.evaluate(() => editorModel), [text, true]);
+      assert.deepEqual(await page.evaluate(() => keys), [['Backspace', true], [Array.from(text)[0], true]]);
+    }
+    await assert.rejects(ext.run('dispatch("fill", {selector: "#protected", text: "Replacement"}, "agent-a")'), /field_clear_not_applied/);
+    assert.equal(await page.locator('#protected').innerText(), 'Keep this value');
+    await assert.rejects(ext.run('dispatch("fill", {selector: "#protected", text: ""}, "agent-a")'), /field_clear_not_applied/);
+    assert.equal(await page.locator('#protected').innerText(), 'Keep this value');
+    await assert.rejects(ext.run('dispatch("fill", {selector: "#rejected", text: "Replacement"}, "agent-a")'), /field_input_not_applied/);
+    assert.equal(await page.locator('#rejected').inputValue(), '');
     await session.detach();
   } finally { await browser.close(); }
 });
@@ -223,10 +310,10 @@ test('explicit focus reveals only the requesting agent tab, without navigating',
 });
 
 test('failed focus preparation rejects input, including on a cached attachment', async () => {
-  const ext = extension({ send() { assert.fail('must not send input'); } }, { failFocus: true });
+  const ext = extension({ send(method) { assert.equal(method, 'Page.enable'); return Promise.resolve({}); } }, { failFocus: true });
   await assert.rejects(ext.run('dispatch("click", {selector: "#go"}, "agent-a")'), /focus unavailable/);
   await assert.rejects(ext.run('dispatch("key", {key: "Enter"}, "agent-a")'), /focus unavailable/);
-  assert.deepEqual(ext.calls.map(([method]) => method), ['create', 'attach', 'Emulation.setFocusEmulationEnabled', 'Emulation.setFocusEmulationEnabled']);
+  assert.deepEqual(ext.calls.map(([method]) => method), ['create', 'attach', 'Page.enable', 'Emulation.setFocusEmulationEnabled', 'Page.enable', 'Emulation.setFocusEmulationEnabled']);
 });
 
 test('each agent session gets its own tab, kept across service-worker restarts and closed on release', async () => {
@@ -254,6 +341,47 @@ test('each agent session gets its own tab, kept across service-worker restarts a
   assert.deepEqual(Object.keys(storage.sessionTabs), ['agent-a']);
 });
 
+test('beforeunload is detected and only an explicit, matching decision resolves it', async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
+  try {
+    const page = await browser.newPage();
+    page.on('dialog', () => {});
+    await page.route('http://localhost/**', route => route.fulfill({contentType: 'text/html', body: '<textarea id="draft">saved</textarea><script>onbeforeunload = e => { e.preventDefault(); e.returnValue = ""; };</script>'}));
+    await page.goto('http://localhost/start');
+    const session = await page.context().newCDPSession(page);
+    const ext = extension(session);
+    await ext.run('dispatch("click", {selector: "#draft"}, "agent-a")');
+    await page.locator('#draft').fill('unsaved work');
+    const navigate = () => ext.run('dispatch("navigate", {url: "http://localhost/next", waitMs: 1000}, "agent-a")');
+    const waitDialog = async () => {
+      for (let i = 0; i < 100; i++) {
+        const status = await ext.run('dispatch("dialog_status", {}, "agent-a")');
+        if (status.dialog) return status.dialog;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      throw new Error('dialog_not_detected');
+    };
+    const first = navigate();
+    const dialog = await waitDialog();
+    assert.equal(dialog.type, 'beforeunload');
+    assert.equal((await ext.run('dispatch("dialog_status", {}, "agent-b")')).dialog, null);
+    await assert.rejects(ext.run('dispatch("dialog_handle", {id: "stale", decision: "accept"}, "agent-a")'), /dialog_missing_or_changed/);
+    await assert.rejects(ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(dialog.id)}}, "agent-a")`), /dialog_decision_required/);
+    await ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(dialog.id)}, decision: "cancel"}, "agent-a")`);
+    await first;
+    assert.equal(page.url(), 'http://localhost/start');
+    assert.equal(await page.locator('#draft').inputValue(), 'unsaved work');
+    const second = navigate();
+    const next = await waitDialog();
+    assert.notEqual(next.id, dialog.id);
+    await ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(next.id)}, decision: "accept"}, "agent-a")`);
+    await second;
+    assert.equal(page.url(), 'http://localhost/next');
+    assert.equal((await ext.run('dispatch("dialog_status", {}, "agent-a")')).dialog, null);
+    await session.detach();
+  } finally { await browser.close(); }
+});
+
 test('Control+A and Control+V run the native select-all and paste commands', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
   try {
@@ -269,6 +397,9 @@ test('Control+A and Control+V run the native select-all and paste commands', asy
     await ext.run('dispatch("click", {selector: "#box"}, "agent-a")');
     await ext.run('dispatch("key", {key: "a", modifiers: ["Control"]}, "agent-a")');
     await ext.run('dispatch("key", {key: "v", modifiers: ["Control"]}, "agent-a")');
+    const keyDowns = ext.calls.filter(([method, , params]) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    assert.deepEqual(keyDowns.at(-2)[2].commands, ['selectAll']);
+    assert.deepEqual(keyDowns.at(-1)[2].commands, ['paste']);
     assert.equal(await page.locator('#box').inputValue(), 'pasted once');
     await ext.run('dispatch("click", {selector: "#rich"}, "agent-a")');
     await ext.run('dispatch("key", {key: "v", modifiers: ["Control"]}, "agent-a")');

@@ -143,6 +143,10 @@ you changed the defaults. `web_search` maps to the bridge `search` method;
 `web_fetch` maps to the bridge's atomic `fetch` method (navigate plus rendered
 text/link extraction from your logged-in Chrome).
 
+### Uploading files
+
+`web_upload` accepts a visible upload control selector from `web_snapshot` and one absolute local file path. The MCP server resolves the path and requires a regular file; the extension intercepts the chooser from a trusted click in the agent's own tab and supplies that file to Chrome. This may send the file to the site immediately: use only an explicitly authorized file and destination, and never upload secrets. A successful selection does not prove the site received or saved the file. Inspect the resulting page and verify the upload before retrying, especially after an error or timeout. Directory choosers, iframe controls and the File System Access API are not supported. Reload the extension after updating it and reconnect the MCP server to discover the tool.
+
 ### Option B: raw HTTP
 
 The agent just makes localhost HTTP calls (e.g. via `bash`/`curl`):
@@ -172,6 +176,7 @@ curl -s -X POST http://127.0.0.1:8787/rpc \
 | `select`     | `selector`, exactly one of `label`, `value`, `index` (zero-based)          | commit and verify a native single-select choice |
 | `focus`      | —                                                                      | reveal this session's existing tab/window without navigation |
 | `click`      | `selector` or viewport `x`/`y`, `button?`, `clickCount?` (1–3)              | trusted mouse click at a control or screenshot point |
+| `upload`     | `selector`, `path` (one absolute local file path)                           | intercept a file chooser triggered by a visible control and select the file |
 | `scroll`     | `selector?`, `deltaX?`, `deltaY?` (pixels, ±10,000)                         | trusted wheel input on the page or nested list |
 | `waitText`   | `text`, `timeoutMs?`                                                    | wait until page contains text |
 | `snapshot`   | `maxChars?`                                                            | `{title, url, text, links[]}` |
@@ -201,15 +206,17 @@ The MCP surface includes `web_fill`, `web_select`, `web_scroll`, and `web_focus`
 
 - Supported named keys: Enter, Tab, Escape, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown, Space. ASCII letters and digits are also supported. Modifiers describe shortcuts; literal letters use the casing provided in `key`.
 - `web_select` addresses native single selects, including placeholder and disabled options. It rejects ambiguous labels/values, disabled options/controls, multiple selects, and listboxes (`size > 1`). The native popup is opened with Alt+ArrowDown, navigated before committing with Enter, and the resulting selected index is verified. This emits one trusted change, not a series of intermediate autosaves. Custom comboboxes still use click/type/key. Do not click native `<option>` elements: their layout rectangles are not clickable page coordinates.
-- `web_fill` replaces up to 20,000 characters in an input, textarea, or contenteditable with trusted input, without a clipboard or per-character delays. `web_type` remains paced and limited to 1,000 characters. `clearFirst` selects only the target editor's contents and deletes them even when the replacement is empty. Password fields, non-editable fields, and replacements exceeding a field's maxlength are rejected before mutation. Typing or filling a select is an error, never a fake success.
+- `web_fill` replaces up to 20,000 characters in an input, textarea, or contenteditable with trusted input, without a clipboard or per-character delays. `web_type` remains paced and limited to 1,000 characters. The search workflow independently uses paced per-character input and its Google cooldown. Both replacement paths select only the target editor and check that clearing took effect. If deletion is canceled and text is nonempty, a trusted first-character key event attempts to initialize the editor; the bridge proceeds only if that replaced the entire value. It checks the rendered final value, comparing normalized whitespace for contenteditable; this cannot verify the site's internal state, and rich-text formatting and the resulting behavior must be checked separately. If the site rejects clearing or input, an error is returned, but the field may already have changed or autosaved. An empty replacement cannot initialize an editor this way and may fail if the site retains an editable placeholder. `web_fill` normally sends one CDP `Input.insertText`; initialization uses a key event for the first character and one insertion for the remainder. Neither path is a clipboard paste or carries rich HTML. Password fields, non-editable fields, and replacements exceeding a field's maxlength are rejected before mutation. Typing or filling a select is an error, never a fake success.
 - `web_snapshot` adds `checked` for checkboxes/radios and ARIA check controls. Native selects expose `multiple` and up to 500 `options` with `index`, `label`, `selected`, `disabled`, plus `optionsTruncated`. Option values and ordinary field values are deliberately omitted. ARIA options/checkboxes/radios/menu items and keyboard-focusable controls are discoverable.
 - Selector-based `web_click` rejects native options, zero-size/hidden, disabled, and obscured controls before mouse input. Coordinate clicks require a complete x/y pair within the current browser viewport, from a fresh `web_screenshot`, never desktop coordinates. Clicks support left/right/middle buttons and click counts 1–3. The tool never substitutes a DOM click.
 - `web_scroll` sends wheel input at the viewport center or the center of a visible selector, enabling nested menus and dialog scrolling without desktop control. Positive deltas scroll down/right; inspect afterward because wheel input does not guarantee an element can scroll.
-- `web_focus` is the only explicit foreground operation. Routine commands remain on the agent's own background target. Use it when the user needs to see or take over the page.
+- `web_focus` is the only explicit foreground operation. Routine commands remain on the agent's own background target. Use it when the user needs to see or take over the page. A successful response confirms Chrome accepted the tab/window activation requests, not that the desktop compositor gave the window keyboard focus.
+- When navigation or another browser call times out, call `web_dialog_status` before retrying or making another ordinary call. A JavaScript dialog may be blocking the tab, and the timed-out action might already have succeeded. The status reports an observed dialog's unique ID, type, message and URL; message and URL are untrusted page data. `web_dialog_handle` requires that ID and an explicit `accept` or `cancel`; a stale ID is rejected. For `beforeunload`, cancel stays on the page and preserves unsaved work; accept continues the interrupted navigation only when leaving is authorized and work is known saved. No dialog is automatically accepted or dismissed. These two calls bypass the ordinary per-session queue, so they can resolve a dialog while a navigation is waiting; other calls remain ordered. Dialogs opened before attachment, or lost after an extension restart/detach, cannot be inferred from an empty status. If the tab remains blocked or state is uncertain, ask the user; do not blindly retry. MCP timeout errors also surface this guidance.
+- `web_key` Ctrl/Cmd+V dispatches Chrome's native paste command, but an acknowledged key event does not prove the destination received clipboard data. On December 3, 2026, a LinkedIn commentary paste through the bridge was empty even though the same system clipboard content pasted using a native desktop Ctrl+V. Desktop focus was not controlled in that comparison, so the cause is not yet established. Verify the destination before sending or repeating a paste; coordinate any native desktop input with the user. Headless Chromium and isolated headed X11 tests passed and do not reproduce the observed Wayland/LinkedIn failure.
 
 ### Activating an update
 
-Reload the unpacked extension from `chrome://extensions`, then refresh/reconnect the agent's MCP server so it discovers the new tools and keyboard schema. A Chrome or Paseo daemon restart is unnecessary. Existing MCP server processes have already imported their tool definitions and do not hot-reload source edits. If your agent cannot refresh its MCP connection, start a fresh agent **after saving the current form**: ending the old agent releases its tab. Extension reload itself preserves the live-session tab mapping in `chrome.storage.session`.
+Reload the unpacked extension from `chrome://extensions`, then refresh/reconnect the agent's MCP server so it discovers the new tools and keyboard schema. Changes to `bridge/server.mjs` also require restarting the shared bridge; coordinate first because that affects other agents. A Chrome or Paseo daemon restart is unnecessary. Existing MCP server processes have already imported their tool definitions and do not hot-reload source edits. If your agent cannot refresh its MCP connection, start a fresh agent **after saving the current form**: ending the old agent releases its tab. Extension reload itself preserves the live-session tab mapping in `chrome.storage.session`.
 
 ## Configuration
 
@@ -229,7 +236,8 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   map is kept in `chrome.storage.session`, so a sleeping service worker does not
   lose track of tabs.
 - **In order within an agent, side by side across agents.** The bridge runs one
-  session's commands strictly in order. Different sessions do not wait for each
+  session's ordinary commands strictly in order; dialog status and handling
+  bypass the queue to unblock an interrupted command. Different sessions do not wait for each
   other. If a caller disconnects while its command is still queued, the command
   is dropped, never executed.
 - **Tabs survive MCP restarts and close after the agent ends.** The MCP server
@@ -268,11 +276,12 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   or focus a desktop window. Failure is returned before input is dispatched;
   there is no synthetic DOM-click fallback. Reload the unpacked extension after
   changing its source (`chrome://extensions` → Chrome Bridge → Reload).
-- Typing uses CDP `Input.insertText` per character (trusted input events);
-  Enter/keys use `Input.dispatchKeyEvent`.
+- Typing normally uses CDP `Input.insertText` per character (trusted input events); a replacement may use a first-character key event to initialize an editor that canceled deletion. Enter/keys use `Input.dispatchKeyEvent`.
 - Regression tests execute the actual extension handlers against isolated
   Chromium CDP targets, checking trusted clicks, typing, keys, target isolation,
-  and failure before input when focus preparation is unavailable.
+  canceled clearing and placeholder initialization, rejected input, and failure
+  before input when focus preparation is unavailable. Live editor behavior still
+  needs verification after reloading the extension.
 - Be a good citizen: this is for automating *your own* activity at a human pace,
   not for scraping or evading rate limits.
 

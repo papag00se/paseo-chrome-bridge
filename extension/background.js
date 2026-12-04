@@ -19,6 +19,20 @@ let backoff = 1000;
 
 // ---------- CDP helpers ----------
 const attached = new Set();
+const dialogs = new Map();
+const fileChoosers = new Map();
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (source.tabId == null) return;
+  if (method === 'Page.javascriptDialogOpening') {
+    dialogs.set(source.tabId, { id: crypto.randomUUID(), type: params.type, message: params.message || '', url: params.url || '' });
+  } else if (method === 'Page.javascriptDialogClosed') {
+    dialogs.delete(source.tabId);
+  } else if (method === 'Page.fileChooserOpened') {
+    const chooser = fileChoosers.get(source.tabId);
+    if (chooser && !chooser.event) chooser.event = params;
+  }
+});
 
 function cdp(tabId, method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -45,11 +59,15 @@ async function attach(tabId) {
   // Emulate page focus on this CDP target, not by activating the user's window.
   // Reapply even on cached attachments; propagate errors rather than reporting
   // successful input when Chrome cannot prepare the target.
+  await cdp(tabId, "Page.enable");
   await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
 }
 
 chrome.debugger.onDetach.addListener((source) => {
-  if (source.tabId != null) attached.delete(source.tabId);
+  if (source.tabId != null) {
+    attached.delete(source.tabId);
+    dialogs.delete(source.tabId);
+  }
 });
 
 // Detach from every tab shortly after the last command, so Chrome's
@@ -69,6 +87,7 @@ function scheduleIdleDetach() {
 }
 async function detachAll() {
   for (const id of [...attached]) {
+    if (dialogs.has(id)) continue;
     await new Promise((r) =>
       chrome.debugger.detach({ tabId: id }, () => {
         void chrome.runtime.lastError;
@@ -218,13 +237,57 @@ async function cmdType(tabId, p) {
       } else el.select();
     }
   })()`);
-  if (p.clearFirst) await cmdKey(tabId, { key: 'Backspace' });
   const text = String(p.text || "");
+  let remainder = text;
+  if (p.clearFirst) {
+    await cmdKey(tabId, { key: 'Backspace' });
+    const empty = await evaluate(tabId, `(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el || document.activeElement !== el) throw new Error('field_changed_during_clear');
+      return el.isContentEditable ? el.textContent === '' : el.value === '';
+    })()`);
+    if (!empty) {
+      // Some editors cancel deletion to manage their own placeholder. A real
+      // printable key can initialize them, but must replace the entire value.
+      const first = Array.from(text)[0];
+      if (!first || /[\r\n\t\x00-\x1f\x7f]/.test(first)) throw new Error('field_clear_not_applied');
+      await evaluate(tabId, `(() => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el || document.activeElement !== el) throw new Error('field_changed_during_clear');
+        if (el.isContentEditable) {
+          const selection = getSelection();
+          if (!selection.isCollapsed || !el.contains(selection.anchorNode)) throw new Error('field_clear_not_applied');
+        }
+      })()`);
+      const keyCode = /^[a-zA-Z0-9]$/.test(first) ? first.toUpperCase().charCodeAt(0) : 0;
+      const key = { key: first, code: keyCode ? (/^[0-9]$/.test(first) ? 'Digit' : 'Key') + first.toUpperCase() : 'Unidentified', windowsVirtualKeyCode: keyCode };
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...key, text: first, unmodifiedText: first });
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+      const initialized = await evaluate(tabId, `(() => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el || document.activeElement !== el) throw new Error('field_changed_during_clear');
+        return (el.isContentEditable ? el.textContent : el.value) === ${JSON.stringify(first)};
+      })()`);
+      if (!initialized) throw new Error('field_clear_not_applied');
+      remainder = text.slice(first.length);
+    }
+  }
   const min = p.perCharMinMs ?? 55;
   const max = p.perCharMaxMs ?? 180;
-  for (const chunk of p.instant ? [text] : text) {
+  for (const chunk of p.instant ? [remainder] : remainder) {
     if (chunk) await cdp(tabId, "Input.insertText", { text: chunk });
     if (!p.instant) await sleep(jitter(min, max));
+  }
+  if (p.clearFirst) {
+    const applied = await evaluate(tabId, `(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el || document.activeElement !== el) throw new Error('field_changed_during_input');
+      const expected = ${JSON.stringify(text)};
+      // Rich text commonly turns newlines into blocks and collapses whitespace.
+      const comparable = value => value.replace(/\\s+/g, ' ').trim().normalize('NFC');
+      return el.isContentEditable ? comparable(el.innerText) === comparable(expected) : el.value === expected.replace(/\\r\\n/g, '\\n');
+    })()`);
+    if (!applied) throw new Error('field_input_not_applied');
   }
   return { typed: text.length };
 }
@@ -364,6 +427,28 @@ async function cmdClick(tabId, p) {
   return p.selector !== undefined ? { clicked: p.selector } : {clicked: rect};
 }
 
+async function cmdUpload(tabId, p) {
+  if (typeof p.selector !== 'string' || !p.selector || typeof p.path !== 'string' || !p.path.startsWith('/') || p.path.includes('\0')) throw new Error('upload_requires_selector_and_absolute_path');
+  if (fileChoosers.has(tabId)) throw new Error('file_chooser_already_pending');
+  const chooser = {};
+  fileChoosers.set(tabId, chooser);
+  try {
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+    await cmdClick(tabId, { selector: p.selector });
+    const deadline = Date.now() + 8000;
+    while (!chooser.event && Date.now() < deadline) await sleep(50);
+    if (!chooser.event) throw new Error('file_chooser_not_opened');
+    if (!chooser.event.backendNodeId) throw new Error('file_chooser_has_no_input');
+    await cdp(tabId, 'DOM.setFileInputFiles', { files: [p.path], backendNodeId: chooser.event.backendNodeId });
+    // The site can start uploading or remove the input during its change event.
+    // A successful CDP command is not proof of a completed site upload.
+    return { selected: true, mode: chooser.event.mode };
+  } finally {
+    fileChoosers.delete(tabId);
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false });
+  }
+}
+
 async function cmdScroll(tabId, p) {
   const deltaX = p.deltaX ?? 0, deltaY = p.deltaY ?? 0;
   if (![deltaX, deltaY].every(n => Number.isFinite(n) && Math.abs(n) <= 10000)) throw new Error('invalid_scroll_delta');
@@ -495,6 +580,7 @@ const HANDLERS = {
   focus: cmdFocus,
   key: cmdKey,
   click: cmdClick,
+  upload: cmdUpload,
   scroll: cmdScroll,
   snapshot: cmdSnapshot,
   results: cmdResults,
@@ -510,6 +596,20 @@ async function dispatch(cmd, params = {}, session = "shared") {
   if (cmd === "retain") {
     const keep = new Set(params.sessions || []);
     return closeSessions([...(await loadSessionTabs()).keys()].filter((s) => !keep.has(s)));
+  }
+  if (cmd === 'dialog_status' || cmd === 'dialog_handle') {
+    const tabId = (await loadSessionTabs()).get(session);
+    const dialog = dialogs.get(tabId);
+    if (cmd === 'dialog_status') return { dialog: dialog || null };
+    if (!dialog || dialog.id !== params.id) throw new Error('dialog_missing_or_changed');
+    if (!['accept', 'cancel'].includes(params.decision)) throw new Error('dialog_decision_required');
+    if (dialog.handling) throw new Error('dialog_already_handling');
+    dialog.handling = true;
+    try {
+      await cdp(tabId, 'Page.handleJavaScriptDialog', { accept: params.decision === 'accept' });
+      if (dialogs.get(tabId)?.id === dialog.id) dialogs.delete(tabId);
+      return { handled: dialog.id, decision: params.decision };
+    } finally { delete dialog.handling; }
   }
   const h = HANDLERS[cmd];
   if (!h) throw new Error("unknown_command:" + cmd);

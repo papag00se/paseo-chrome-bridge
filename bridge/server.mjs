@@ -5,8 +5,8 @@
 //
 // Every agent gets its own tab. An agent names itself with a session id on each
 // /rpc call and holds GET /session open while it lives; when that connection
-// drops (the agent exited for any reason), its tab is closed. Commands within
-// one session run in order; different sessions run independently, except that
+// drops (the agent exited for any reason), its tab is closed. Ordinary commands
+// within one session run in order; dialog controls bypass that queue. Different sessions run independently, except that
 // Google searches from all sessions share one spacing window (HTTP 429).
 //
 // Nothing here is secret. Bind is 127.0.0.1 only. Optional shared token via
@@ -136,7 +136,7 @@ export function createBridge({
   }
 
   // ---- sessions ----------------------------------------------------------------
-  // Commands for one session run strictly in order (one agent, one tab).
+  // Ordinary commands for one session run in order (one agent, one tab).
   // Tasks whose caller disconnected while waiting are skipped, never executed:
   // an abandoned command must not type into the tab a minute later.
   const chains = new Map(); // session -> promise tail
@@ -272,7 +272,11 @@ export function createBridge({
           if (!res.writableEnded) callerGone = true;
         });
         try {
-          const result = await inSession(session, () => run(method, params || {}, session), () => callerGone);
+          // Dialog controls must reach the extension while a navigation in this
+          // session is waiting for that very dialog; all other calls stay ordered.
+          const result = ['dialog_status', 'dialog_handle'].includes(method)
+            ? await run(method, params || {}, session)
+            : await inSession(session, () => run(method, params || {}, session), () => callerGone);
           if (!callerGone) json(res, 200, { ok: true, result });
         } catch (err) {
           if (callerGone) return;
