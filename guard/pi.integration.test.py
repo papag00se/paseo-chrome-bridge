@@ -1,7 +1,7 @@
 """Real Pi RPC tests; no models or browser tools are called."""
 import json, os, pathlib, selectors, subprocess, tempfile, time, unittest
 ROOT = pathlib.Path(__file__).resolve().parent
-PI = '/home/jesse/.local/share/mise/installs/pi/latest/pi/pi'
+PI = '/usr/bin/pi'
 
 class GuardTests(unittest.TestCase):
     def probe(self, extra=(), env=None):

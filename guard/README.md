@@ -25,7 +25,7 @@ The Codex provider command in `/home/you/.paseo/config.json` is:
   "/usr/bin/node",
   "/home/you/Work/chrome-bridge/guard/codex.mjs",
   "--upstream",
-  "/home/you/.local/share/mise/installs/codex/latest/bin/codex"
+  "/usr/bin/codex"
 ]
 ```
 
@@ -85,7 +85,7 @@ Paseo's own `paseo_browser_*` tools drive a separate browser without the user's 
 ## Pi in Paseo
 
 The Pi provider command in `~/.paseo/config.json` now starts `/usr/bin/node`
-with `guard/pi.mjs --upstream /home/you/.local/share/mise/installs/pi/latest/pi/pi`,
+with `guard/pi.mjs --upstream /usr/bin/pi`,
 preserving the previous `--exclude-tools` setting. The gateway appends the
 explicit `pi-extension.ts` extension and uses Pi's RPC protocol. Pi's
 `openai-codex` model provider does not make the Codex app-server guard apply;

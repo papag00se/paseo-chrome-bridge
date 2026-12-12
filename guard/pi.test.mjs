@@ -15,7 +15,7 @@ test('LF framing preserves Unicode separators and split UTF-8',()=>{
 test('missing guard extension rejects prompt without starting a model',async()=>{
   const input=new PassThrough(),output=new PassThrough(),errors=new PassThrough();
   const records=[];
-  const gateway=runPiGateway({command:'/home/jesse/.local/share/mise/installs/pi/latest/pi/pi',args:['--mode','rpc','--no-session','--no-extensions'],input,output,errors});
+  const gateway=runPiGateway({command:'/usr/bin/pi',args:['--mode','rpc','--no-session','--no-extensions'],input,output,errors});
   try {
     const result=new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error('test timed out')),10000);
