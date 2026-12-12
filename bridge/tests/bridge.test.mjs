@@ -74,6 +74,22 @@ test("each agent's commands run in order in its own session; agents run side by 
   }
 });
 
+test('dialog controls bypass a blocked session command without reordering ordinary commands', async () => {
+  const b = await start({delayMs: 150});
+  try {
+    const navigation = b.rpc('agent-a', 'navigate', {url: 'https://example.test'});
+    await until(() => b.received.some(m => m.cmd === 'navigate'));
+    const click = b.rpc('agent-a', 'click', {selector: '#later'});
+    const status = b.rpc('agent-a', 'dialog_status');
+    const handle = b.rpc('agent-a', 'dialog_handle', {id: '1', decision: 'cancel'});
+    await until(() => b.received.some(m => m.cmd === 'dialog_handle'));
+    assert.ok(b.received.some(m => m.cmd === 'dialog_status'));
+    assert.ok(!b.received.some(m => m.cmd === 'click'));
+    assert.ok((await Promise.all([navigation, click, status, handle])).every(r => r.body.ok));
+    assert.deepEqual(b.received.filter(m => m.cmd === 'navigate' || m.cmd === 'click').map(m => m.cmd), ['navigate', 'click']);
+  } finally { await b.close(); }
+});
+
 test("Google searches share one cooldown across agents and answer 429 with the wait", async () => {
   let now = 1_000_000;
   const cooldown = createGoogleCooldown({ minIntervalMs: 30_000, jitterMs: 0, now: () => now });

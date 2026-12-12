@@ -20,9 +20,9 @@ Give a Paseo agent access to your existing Chrome session through a local bridge
 | --- | --- |
 | Existing browser session | Work in your normal logged-in Chrome instead of launching a second profile |
 | Local transport | A Node bridge on `127.0.0.1` connects agents and the MV3 extension |
-| Browser MCP tools | Search, inspect, click controls or screenshot coordinates, scroll nested menus, fill rich text, select dropdown options, use keyboard shortcuts, and capture screenshots |
+| Browser MCP tools | Search, inspect, click controls or screenshot coordinates, select authorized files for upload, scroll nested menus, fill rich text, select dropdown options, use keyboard shortcuts, explicitly handle browser dialogs, and capture screenshots |
 | Native plugin settings | Bridge status, extension status, and Start/Stop controls |
-| One tab per agent | Each agent works in its own background tab; its calls run in order; explicit `web_focus` reveals its page to the user |
+| One tab per agent | Each agent works in its own background tab; ordinary calls run in order, dialog controls can unblock them, and explicit `web_focus` reveals its page to the user |
 | Google search pacing | Google searches from all agents are spaced out; agents get a clear "retry in N seconds" |
 | Companion utilities | Optional native desktop MCP tools and provider launch guards |
 
@@ -72,7 +72,7 @@ Call `web_profile` without arguments to list connected profiles and the current 
 
 ## Form controls
 
-Use `web_scroll` for nested menus/dialogs and browser-viewport coordinate clicks for custom controls without semantic selectors. Use `web_select` for native dropdowns; choose an exact label, value, or zero-based option index from `web_snapshot`. Selection is committed with trusted keyboard input and verified. `web_key` supports arrows, Home/End, PageUp/PageDown, Delete, Space, letters/digits, modifiers, and repetition. Use `web_fill` for long input/textarea/rich-text replacements; `web_type(clearFirst: true)` also clears rich text and handles empty replacements. Neither exposes passwords or uses the clipboard. Snapshots include checkbox/radio state and native option labels/selection, but never input values.
+Use `web_upload` with a visible upload control and an explicitly authorized local file to intercept its chooser without desktop input; selection may upload immediately and must be verified on the site. See the [upload guidance](docs/REFERENCE.md#uploading-files) for limits. Use `web_scroll` for nested menus/dialogs and browser-viewport coordinate clicks for custom controls without semantic selectors. Use `web_select` for native dropdowns; choose an exact label, value, or zero-based option index from `web_snapshot`. Selection is committed with trusted keyboard input and verified. `web_key` supports arrows, Home/End, PageUp/PageDown, Delete, Space, letters/digits, modifiers, and repetition. Use `web_fill` for long input/textarea/rich-text replacements; `web_type(clearFirst: true)` also clears rich text and handles empty replacements. Both check replacement results, but errors can leave a field changed, and rich-text formatting still needs inspection. Neither exposes passwords or uses the clipboard. Snapshots include checkbox/radio state and native option labels/selection, but never input values.
 
 After upgrading, **reload Chrome Bridge in `chrome://extensions`**, then refresh/reconnect the agent's MCP tools (or start a new agent). No Chrome or Paseo daemon restart is required. Existing MCP processes retain their old tool definitions until refreshed; ending an agent closes its own browser tab, so save any open form before ending/restarting the agent. Extension reload alone retains live-session tabs.
 
