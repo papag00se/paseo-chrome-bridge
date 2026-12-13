@@ -111,12 +111,34 @@ export function createBridge({
   let seq = 0;
   const pending = new Map(); // id -> { resolve, reject, timer }
 
-  function sendToExtension(cmd, params, session, timeoutMs = EXTENSION_COMMAND_TIMEOUT_MS) {
+  // Two browser processes can share one profile directory (e.g. a windowless background Chrome
+  // plus the one with windows), so the same account email registers twice. Treat that as one
+  // profile and use the most recently connected socket (Map keeps insertion order).
+  function profileMatches(profile) {
+    const all = [...extensions].filter(([socket, info]) => socket.readyState === socket.OPEN && info?.profile === profile);
+    return all.reverse(); // newest first
+  }
+
+  // A windowless duplicate browser answers "No current window"; fall through to the next one.
+  async function sendToExtension(cmd, params, session, timeoutMs = EXTENSION_COMMAND_TIMEOUT_MS) {
+    const profile = selectedProfiles.get(session);
+    const candidates = profile ? profileMatches(profile) : [null];
+    let lastErr;
+    for (const candidate of candidates) {
+      try { return await sendToSocket(candidate && candidate[0], cmd, params, session, timeoutMs); }
+      catch (err) {
+        lastErr = err;
+        if (!/No current window/.test(String(err && err.message))) throw err;
+      }
+    }
+    throw lastErr || new Error("profile_not_connected");
+  }
+
+  function sendToSocket(forced, cmd, params, session, timeoutMs) {
     return new Promise((resolve, reject) => {
       const profile = selectedProfiles.get(session);
-      const matches = profile ? [...extensions].filter(([socket, info]) => socket.readyState === socket.OPEN && info?.profile === profile) : [];
-      if (profile && matches.length !== 1) return reject(new Error(matches.length ? "profile_ambiguous" : "profile_not_connected"));
-      const socket = profile ? matches[0][0] : (sessionSockets.get(session) || extSocket);
+      if (profile && !forced) return reject(new Error("profile_not_connected"));
+      const socket = profile ? forced : (sessionSockets.get(session) || extSocket);
       if (!socket || socket.readyState !== socket.OPEN) {
         return reject(new Error("extension_not_connected"));
       }
@@ -194,12 +216,11 @@ export function createBridge({
   }
 
   function run(method, params, session) {
-    if (method === "profiles") return { profiles: [...extensions].filter(([socket]) => socket.readyState === socket.OPEN).map(([, info]) => info?.profile || null), selected: selectedProfiles.get(session) || null };
+    if (method === "profiles") return { profiles: [...new Set([...extensions].filter(([socket]) => socket.readyState === socket.OPEN).map(([, info]) => info?.profile || null))], selected: selectedProfiles.get(session) || null };
     if (method === "selectProfile") {
       const profile = params.profile;
       if (typeof profile !== "string" || !profile.trim()) throw new Error("profile_required");
-      const matches = [...extensions].filter(([socket, info]) => socket.readyState === socket.OPEN && info?.profile === profile);
-      if (matches.length !== 1) throw new Error(matches.length ? "profile_ambiguous" : "profile_not_connected");
+      if (!profileMatches(profile).length) throw new Error("profile_not_connected");
       selectedProfiles.set(session, profile);
       sessionSockets.delete(session);
       return { selected: profile };
