@@ -42,7 +42,8 @@ export function runPiGateway({command,args,input=process.stdin,output=process.st
     const [response,result] = await Promise.all([call('prompt',{message:`/chrome-bridge-guard-check ${id}`}),inventory]);
     if (!response.success || response.data?.disposition !== 'handled') throw new Error('Pi inventory command was not handled');
     if (!result.ok) throw new Error(result.error || 'Pi inventory rejected');
-    errors.write('[chrome-bridge-guard] PASS Pi inventory and Chrome Bridge health\n');
+    if (result.warning) errors.write(`[chrome-bridge-guard] WARN ${result.warning}; continuing without browser tools\n`);
+    else errors.write('[chrome-bridge-guard] PASS Pi inventory and Chrome Bridge health\n');
   }
   lines(child.stdout,line=>{
     let data; try {data=JSON.parse(line);} catch {child.kill();return;}

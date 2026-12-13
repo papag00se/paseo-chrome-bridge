@@ -94,12 +94,14 @@ this is a separate launch path and a separately tested guard.
 Before forwarding prompt, steer, follow_up, compact, or bash requests, the
 Pi gateway checks that its inventory command is registered, then obtains the
 actual Pi tool inventory through that command.
-The inventory requires all eight Chrome Bridge tools to be active. With `--pi-web-companion`, the bridge search and fetch are named `chrome_search` and `chrome_fetch`; public pi-web tools cannot stand in for missing bridge tools. The inventory rejects
+The inventory reports whether all eight Chrome Bridge tools are active. With `--pi-web-companion`, the bridge search and fetch are named `chrome_search` and `chrome_fetch`; public pi-web tools cannot stand in for missing bridge tools. The inventory rejects
 callable `cua_repl`/`node_repl` tools or unified-computer-use source metadata.
-Missing guard extension, missing tools, and unknown or timed-out inventory
+Missing tools only produce a `[chrome-bridge-guard] WARN` line: browser loss
+never blocks ordinary turns or non-browser tools. A missing guard extension,
+a banned integration, and unknown or timed-out inventory
 results reject the work with `CHROME_BRIDGE_GUARD`.
 No model request is used to perform this check. The extension also validates
-ordinary input and blocks tool calls when the inventory violates the rule,
+ordinary input and blocks tool calls when a banned integration is present,
 including banned targets through the generic `mcp` adapter tool.
 
 This checks Pi's loaded tool names/source metadata;

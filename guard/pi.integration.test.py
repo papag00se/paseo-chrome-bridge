@@ -51,10 +51,13 @@ class GuardTests(unittest.TestCase):
         self.assertIn('Banned integration present',result['error'])
         self.assertFalse(any(r.get('type')=='agent_start' for r in records))
 
-    def test_missing_bridge_tool(self):
-        result,_=self.probe(['--exclude-tools','web_click'])
-        self.assertFalse(result['success'],result)
-        self.assertIn('web_click',result['error'])
+    def test_missing_bridge_tool_does_not_block_work(self):
+        # Incident 2026-12-12: a deleted MCP registration removed every bridge
+        # tool and the guard rejected all Pi turns. Browser loss must not stop work.
+        result,records=self.probe(['--exclude-tools','web_click'])
+        self.assertTrue(result['success'],result)
+        self.assertEqual(result['data']['output'],'guard-probe')
+        self.assertFalse(any(r.get('type')=='agent_start' for r in records))
 
     def test_unavailable_bridge_does_not_block_shell_work(self):
         result,records=self.probe(env={'BRIDGE_PORT':'1'})
