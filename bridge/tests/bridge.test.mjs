@@ -4,11 +4,27 @@ import http from "node:http";
 import { WebSocket } from "ws";
 import { createBridge } from "../server.mjs";
 import { createGoogleCooldown, isGoogleSearch } from "../google-cooldown.mjs";
+import { createChromeVerifier, requireSilentChrome } from "../chrome-safety.mjs";
+
+function chromeVerifier({ flagged = true, failure = null } = {}) {
+  const files = {
+    '/proc/42/cmdline': '/opt/google/chrome/chrome --type=utility --utility-sub-type=network.mojom.NetworkService',
+    '/proc/42/stat': '42 (chrome) S 10 0 0',
+    '/proc/10/cmdline': `/opt/google/chrome/chrome${flagged ? ' --silent-debugger-extension-api' : ''}`,
+  };
+  return createChromeVerifier({
+    platform: 'linux', uid: 1000,
+    exec: () => { if (failure === 'peer') throw new Error('ss failed'); return '0 0 127.0.0.1:1234 127.0.0.1:8787 users:(("chrome",pid=42,fd=5))'; },
+    read: path => { if (failure === 'process') throw new Error('process inaccessible'); if (!(path in files)) throw new Error('missing process'); return files[path]; },
+    readlink: () => '/opt/google/chrome/chrome',
+    stat: () => ({uid: 1000}),
+  });
+}
 
 // Starts a real bridge plus a stand-in extension on a real WebSocket. The
 // stand-in records every command and answers after `delayMs`.
-async function start({ cooldown, delayMs = 0, releaseGraceMs = 0 } = {}) {
-  const bridge = createBridge({ cooldown, releaseGraceMs, log: () => {} });
+async function start({ cooldown, delayMs = 0, releaseGraceMs = 0, verifyChrome = chromeVerifier() } = {}) {
+  const bridge = createBridge({ cooldown, releaseGraceMs, verifyChrome, log: () => {} });
   await new Promise((resolve) => bridge.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${bridge.server.address().port}`;
   const received = [];
@@ -50,6 +66,34 @@ const until = async (check, timeoutMs = 2000) => {
   }
 };
 
+test('browser commands reach only a verified flagged Chrome connection', async () => {
+  for (const [name, verify, allowed] of [
+    ['flagged', chromeVerifier(), true],
+    ['unflagged', chromeVerifier({flagged: false}), false],
+    ['unidentifiable connection', chromeVerifier({failure: 'peer'}), false],
+    ['unreadable process', chromeVerifier({failure: 'process'}), false],
+    ['real non-Chrome peer', requireSilentChrome, false],
+  ]) {
+    const b = await start({verifyChrome: verify});
+    try {
+      const result = await b.rpc('agent-a', 'click', {selector: '#go'});
+      assert.equal(result.body.ok, allowed, name);
+      assert.equal(b.received.some(m => m.cmd === 'click'), allowed, name);
+      if (!allowed) assert.match(result.body.error, /cannot verify/);
+    } finally { await b.close(); }
+  }
+  let flagged = true;
+  const allowed = chromeVerifier();
+  const blocked = chromeVerifier({ flagged: false });
+  const b = await start({ verifyChrome: socket => (flagged ? allowed : blocked)(socket) });
+  try {
+    assert.equal((await b.rpc('agent-a', 'snapshot')).body.ok, true);
+    flagged = false;
+    assert.equal((await b.rpc('agent-a', 'click', {selector: '#go'})).body.ok, false);
+    assert.ok(!b.received.some(m => m.cmd === 'click'), 'verification is repeated before each command');
+  } finally { await b.close(); }
+});
+
 test("each agent's commands run in order in its own session; agents run side by side", async () => {
   const b = await start({ delayMs: 60 });
   try {
@@ -67,8 +111,11 @@ test("each agent's commands run in order in its own session; agents run side by 
     // ...but different agents do not wait for each other.
     assert.ok(b.overlaps.some((o) => o.total === 2));
     // Raw callers without a session share one tab.
-    await b.rpc(undefined, "snapshot");
+    await b.rpc(undefined, "snapshot", { focus: true });
     assert.equal(b.received.at(-1).session, "shared");
+    assert.equal('focus' in b.received.at(-1).params, false, 'ordinary commands cannot request foreground activation');
+    await b.rpc('agent-a', 'focus');
+    assert.equal(b.received.at(-1).cmd, 'focus', 'the explicit focus command is preserved');
   } finally {
     await b.close();
   }

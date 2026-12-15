@@ -66,7 +66,7 @@ node server.mjs           # or: BRIDGE_PORT=8787 node server.mjs
    debugging this browser"* bar whenever an extension attaches `chrome.debugger`, and the
    bar pushes the page down, which throws off click coordinates. Launch Chrome with
    `--silent-debugger-extension-api` (one line in `~/.config/chrome-flags.conf` on Linux)
-   to suppress it. Chrome reads the flag only at launch, so restart Chrome once.
+   to suppress it. Chrome reads the flag only at launch, so restart Chrome once. The bridge checks the actual Chrome process behind each extension connection before sending browser commands; if it cannot verify the flag, it refuses the command. This check currently requires Linux, `ss`, and an inspectable local Chrome network process. Other launchers that bypass the packaged `google-chrome-stable` wrapper must supply the flag themselves.
 
 ### 3. Keep the bridge running (pick one)
 
@@ -167,7 +167,7 @@ curl -s -X POST http://127.0.0.1:8787/rpc \
 
 | method       | params                                                                 | does |
 |--------------|------------------------------------------------------------------------|------|
-| `search`     | `query`, `engine` (`google`\|`bing`\|`duckduckgo`), `limit?`, `focus?`, pacing | navigate → human-type → Enter → parsed `results` |
+| `search`     | `query`, `engine` (`google`\|`bing`\|`duckduckgo`), `limit?`, pacing | navigate → human-type → Enter → parsed `results` |
 | `fetch`      | `url`, `waitMs?`, `maxChars?`                                          | atomic navigate + snapshot |
 | `navigate`   | `url`, `waitMs?`                                                        | go to URL in the session's tab |
 | `type`       | `selector`, `text`, `clearFirst?`, `perCharMinMs?`, `perCharMaxMs?`     | focus + trusted per-char typing |
@@ -181,7 +181,7 @@ curl -s -X POST http://127.0.0.1:8787/rpc \
 | `waitText`   | `text`, `timeoutMs?`                                                    | wait until page contains text |
 | `snapshot`   | `maxChars?`                                                            | `{title, url, text, links[]}` |
 | `results`    | `limit?`                                                              | Google-aware `{query, count, results:[{rank,title,url,snippet}]}` |
-| `openResult` | `n` (1-based), `focus?`, `maxChars?`                                   | human-paced trusted click into the Nth result → `{opened, target, page}` |
+| `openResult` | `n` (1-based), `maxChars?`                                             | human-paced trusted click into the Nth result → `{opened, target, page}` |
 | `screenshot` | —                                                                      | `{dataUrl}` PNG |
 | `eval`       | `expression`                                                          | evaluate JS, return value |
 
@@ -266,8 +266,7 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   extensions.
 - Agent tabs are **background tabs** in a "Paseo" tab group, created on
   demand. They never hijack the tab you are viewing, and never touch app/PWA
-  windows (e.g. Discord installed as a Chrome web app). Pass `"focus": true` to
-  `navigate` to bring the agent's tab to the front.
+  windows (e.g. Discord installed as a Chrome web app). Use the explicit `focus` command to bring the agent's tab to the front; ordinary commands ignore a `focus` parameter.
 - `chrome.debugger` shows a persistent info bar while attached. Harmless.
 - MV3 service workers sleep when idle; the extension reconnects automatically
   and a `chrome.alarms` keep-alive plus bridge pings keep the socket live.

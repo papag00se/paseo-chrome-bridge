@@ -135,7 +135,7 @@ function addToPaseoGroup(tabId) {
   return groupChain;
 }
 
-async function tabFor(session, focus = false) {
+async function tabFor(session) {
   const map = await loadSessionTabs();
   let tabId = map.get(session);
   if (tabId != null) {
@@ -151,13 +151,6 @@ async function tabFor(session, focus = false) {
     map.set(session, tabId);
     await saveSessionTabs(map);
     await addToPaseoGroup(tabId);
-  }
-  if (focus) {
-    try {
-      const t = await chrome.tabs.get(tabId);
-      await chrome.tabs.update(tabId, { active: true });
-      if (t.windowId != null) await chrome.windows.update(t.windowId, { focused: true });
-    } catch {}
   }
   return tabId;
 }
@@ -613,7 +606,7 @@ async function dispatch(cmd, params = {}, session = "shared") {
   }
   const h = HANDLERS[cmd];
   if (!h) throw new Error("unknown_command:" + cmd);
-  const tabId = await tabFor(session, !!params.focus);
+  const tabId = await tabFor(session);
   await attach(tabId);
   return h(tabId, params);
 }
