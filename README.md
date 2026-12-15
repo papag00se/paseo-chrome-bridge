@@ -87,7 +87,9 @@ The optional native desktop tools target Linux/Hyprland and are documented separ
 ## Development
 
 ```bash
-node --test mcp/tests/*.test.mjs bridge/tests/*.test.mjs guard/*.test.mjs
+TMPDIR=/var/tmp node --test --test-concurrency=1 mcp/tests/*.test.mjs bridge/tests/*.test.mjs guard/*.test.mjs
 ```
+
+The background-focus regression uses `sway`, `swaymsg`, and Chromium in a separate headless Wayland session with a temporary profile; it does not use the desktop or the user's browser. The bridge checks Chrome's process using Linux `/proc` and `ss` before forwarding browser commands.
 
 [Full setup, MCP tools, and transport details →](docs/REFERENCE.md) · [Desktop MCP](mcp/DESKTOP.md) · [Provider guards](guard/README.md)

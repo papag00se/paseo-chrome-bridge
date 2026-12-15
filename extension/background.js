@@ -21,11 +21,14 @@ let backoff = 1000;
 const attached = new Set();
 const dialogs = new Map();
 const fileChoosers = new Map();
+const dialogWaiters = new Map(); // tabId -> callbacks fired when a JavaScript dialog opens on that tab
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId == null) return;
   if (method === 'Page.javascriptDialogOpening') {
-    dialogs.set(source.tabId, { id: crypto.randomUUID(), type: params.type, message: params.message || '', url: params.url || '' });
+    const dialog = { id: crypto.randomUUID(), type: params.type, message: params.message || '', url: params.url || '' };
+    dialogs.set(source.tabId, dialog);
+    for (const notify of dialogWaiters.get(source.tabId) || []) notify(dialog);
   } else if (method === 'Page.javascriptDialogClosed') {
     dialogs.delete(source.tabId);
   } else if (method === 'Page.fileChooserOpened') {
@@ -33,6 +36,26 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (chooser && !chooser.event) chooser.event = params;
   }
 });
+
+function dialogBlockedError({ id, type, message, url }) {
+  return new Error(`dialog_blocking ${JSON.stringify({ id, type, message, url })}`);
+}
+
+// A page with an open JavaScript dialog (alert, confirm, beforeunload "Leave site?")
+// cannot run anything else, so a command would hang until the bridge times out.
+// Fail the command with the dialog's details as soon as it opens instead.
+function failOnDialog(tabId, work) {
+  return new Promise((resolve, reject) => {
+    const waiters = dialogWaiters.get(tabId) || new Set();
+    dialogWaiters.set(tabId, waiters);
+    const notify = (dialog) => reject(dialogBlockedError(dialog));
+    waiters.add(notify);
+    work().then(resolve, reject).finally(() => {
+      waiters.delete(notify);
+      if (!waiters.size) dialogWaiters.delete(tabId);
+    });
+  });
+}
 
 function cdp(tabId, method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -135,7 +158,7 @@ function addToPaseoGroup(tabId) {
   return groupChain;
 }
 
-async function tabFor(session, focus = false) {
+async function tabFor(session) {
   const map = await loadSessionTabs();
   let tabId = map.get(session);
   if (tabId != null) {
@@ -151,13 +174,6 @@ async function tabFor(session, focus = false) {
     map.set(session, tabId);
     await saveSessionTabs(map);
     await addToPaseoGroup(tabId);
-  }
-  if (focus) {
-    try {
-      const t = await chrome.tabs.get(tabId);
-      await chrome.tabs.update(tabId, { active: true });
-      if (t.windowId != null) await chrome.windows.update(t.windowId, { focused: true });
-    } catch {}
   }
   return tabId;
 }
@@ -613,9 +629,10 @@ async function dispatch(cmd, params = {}, session = "shared") {
   }
   const h = HANDLERS[cmd];
   if (!h) throw new Error("unknown_command:" + cmd);
-  const tabId = await tabFor(session, !!params.focus);
+  const tabId = await tabFor(session);
+  if (dialogs.has(tabId)) throw dialogBlockedError(dialogs.get(tabId));
   await attach(tabId);
-  return h(tabId, params);
+  return failOnDialog(tabId, () => h(tabId, params));
 }
 
 // ---------- bridge connection ----------

@@ -66,7 +66,7 @@ node server.mjs           # or: BRIDGE_PORT=8787 node server.mjs
    debugging this browser"* bar whenever an extension attaches `chrome.debugger`, and the
    bar pushes the page down, which throws off click coordinates. Launch Chrome with
    `--silent-debugger-extension-api` (one line in `~/.config/chrome-flags.conf` on Linux)
-   to suppress it. Chrome reads the flag only at launch, so restart Chrome once.
+   to suppress it. Chrome reads the flag only at launch, so restart Chrome once. The bridge checks the actual Chrome process behind each extension connection before sending browser commands; if it cannot verify the flag, it refuses the command. This check currently requires Linux, `ss`, and an inspectable local Chrome network process. Other launchers that bypass the packaged `google-chrome-stable` wrapper must supply the flag themselves.
 
 ### 3. Keep the bridge running (pick one)
 
@@ -167,7 +167,7 @@ curl -s -X POST http://127.0.0.1:8787/rpc \
 
 | method       | params                                                                 | does |
 |--------------|------------------------------------------------------------------------|------|
-| `search`     | `query`, `engine` (`google`\|`bing`\|`duckduckgo`), `limit?`, `focus?`, pacing | navigate → human-type → Enter → parsed `results` |
+| `search`     | `query`, `engine` (`google`\|`bing`\|`duckduckgo`), `limit?`, pacing | navigate → human-type → Enter → parsed `results` |
 | `fetch`      | `url`, `waitMs?`, `maxChars?`                                          | atomic navigate + snapshot |
 | `navigate`   | `url`, `waitMs?`                                                        | go to URL in the session's tab |
 | `type`       | `selector`, `text`, `clearFirst?`, `perCharMinMs?`, `perCharMaxMs?`     | focus + trusted per-char typing |
@@ -181,7 +181,7 @@ curl -s -X POST http://127.0.0.1:8787/rpc \
 | `waitText`   | `text`, `timeoutMs?`                                                    | wait until page contains text |
 | `snapshot`   | `maxChars?`                                                            | `{title, url, text, links[]}` |
 | `results`    | `limit?`                                                              | Google-aware `{query, count, results:[{rank,title,url,snippet}]}` |
-| `openResult` | `n` (1-based), `focus?`, `maxChars?`                                   | human-paced trusted click into the Nth result → `{opened, target, page}` |
+| `openResult` | `n` (1-based), `maxChars?`                                             | human-paced trusted click into the Nth result → `{opened, target, page}` |
 | `screenshot` | —                                                                      | `{dataUrl}` PNG |
 | `eval`       | `expression`                                                          | evaluate JS, return value |
 
@@ -211,6 +211,7 @@ The MCP surface includes `web_fill`, `web_select`, `web_scroll`, and `web_focus`
 - Selector-based `web_click` rejects native options, zero-size/hidden, disabled, and obscured controls before mouse input. Coordinate clicks require a complete x/y pair within the current browser viewport, from a fresh `web_screenshot`, never desktop coordinates. Clicks support left/right/middle buttons and click counts 1–3. The tool never substitutes a DOM click.
 - `web_scroll` sends wheel input at the viewport center or the center of a visible selector, enabling nested menus and dialog scrolling without desktop control. Positive deltas scroll down/right; inspect afterward because wheel input does not guarantee an element can scroll.
 - `web_focus` is the only explicit foreground operation. Routine commands remain on the agent's own background target. Use it when the user needs to see or take over the page. A successful response confirms Chrome accepted the tab/window activation requests, not that the desktop compositor gave the window keyboard focus.
+- A JavaScript dialog (alert, confirm, `beforeunload` "Leave site?") that opens during a command, or is already open when one starts, fails that command immediately with `BLOCKED_BY_DIALOG`: the dialog's ID, type, page URL and (untrusted) message, plus the explicit `web_dialog_handle` decision to make. The extension raises it as `dialog_blocking {json}`; the MCP layer formats it. Only dialogs the extension observed are reported this way; anything else still times out as described next.
 - When navigation or another browser call times out, call `web_dialog_status` before retrying or making another ordinary call. A JavaScript dialog may be blocking the tab, and the timed-out action might already have succeeded. The status reports an observed dialog's unique ID, type, message and URL; message and URL are untrusted page data. `web_dialog_handle` requires that ID and an explicit `accept` or `cancel`; a stale ID is rejected. For `beforeunload`, cancel stays on the page and preserves unsaved work; accept continues the interrupted navigation only when leaving is authorized and work is known saved. No dialog is automatically accepted or dismissed. These two calls bypass the ordinary per-session queue, so they can resolve a dialog while a navigation is waiting; other calls remain ordered. Dialogs opened before attachment, or lost after an extension restart/detach, cannot be inferred from an empty status. If the tab remains blocked or state is uncertain, ask the user; do not blindly retry. MCP timeout errors also surface this guidance.
 - `web_key` Ctrl/Cmd+V dispatches Chrome's native paste command, but an acknowledged key event does not prove the destination received clipboard data. On December 3, 2026, a LinkedIn commentary paste through the bridge was empty even though the same system clipboard content pasted using a native desktop Ctrl+V. Desktop focus was not controlled in that comparison, so the cause is not yet established. Verify the destination before sending or repeating a paste; coordinate any native desktop input with the user. Headless Chromium and isolated headed X11 tests passed and do not reproduce the observed Wayland/LinkedIn failure.
 
@@ -266,8 +267,7 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   extensions.
 - Agent tabs are **background tabs** in a "Paseo" tab group, created on
   demand. They never hijack the tab you are viewing, and never touch app/PWA
-  windows (e.g. Discord installed as a Chrome web app). Pass `"focus": true` to
-  `navigate` to bring the agent's tab to the front.
+  windows (e.g. Discord installed as a Chrome web app). Use the explicit `focus` command to bring the agent's tab to the front; ordinary commands ignore a `focus` parameter.
 - `chrome.debugger` shows a persistent info bar while attached. Harmless.
 - MV3 service workers sleep when idle; the extension reconnects automatically
   and a `chrome.alarms` keep-alive plus bridge pings keep the socket live.

@@ -353,6 +353,7 @@ test('beforeunload is detected and only an explicit, matching decision resolves 
     await ext.run('dispatch("click", {selector: "#draft"}, "agent-a")');
     await page.locator('#draft').fill('unsaved work');
     const navigate = () => ext.run('dispatch("navigate", {url: "http://localhost/next", waitMs: 1000}, "agent-a")');
+    const blockedNavigation = () => assert.rejects(navigate(), err => err.message.startsWith('dialog_blocking ') && JSON.parse(err.message.slice(16)).type === 'beforeunload');
     const waitDialog = async () => {
       for (let i = 0; i < 100; i++) {
         const status = await ext.run('dispatch("dialog_status", {}, "agent-a")');
@@ -361,22 +362,25 @@ test('beforeunload is detected and only an explicit, matching decision resolves 
       }
       throw new Error('dialog_not_detected');
     };
-    const first = navigate();
+    const first = blockedNavigation();
     const dialog = await waitDialog();
     assert.equal(dialog.type, 'beforeunload');
+    // The blocked navigation fails fast with the dialog's details instead of hanging until the bridge times out,
+    // and so does any other command sent to the blocked tab.
+    await first;
+    await assert.rejects(ext.run('dispatch("snapshot", {}, "agent-a")'), /dialog_blocking/);
     assert.equal((await ext.run('dispatch("dialog_status", {}, "agent-b")')).dialog, null);
     await assert.rejects(ext.run('dispatch("dialog_handle", {id: "stale", decision: "accept"}, "agent-a")'), /dialog_missing_or_changed/);
     await assert.rejects(ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(dialog.id)}}, "agent-a")`), /dialog_decision_required/);
     await ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(dialog.id)}, decision: "cancel"}, "agent-a")`);
-    await first;
     assert.equal(page.url(), 'http://localhost/start');
     assert.equal(await page.locator('#draft').inputValue(), 'unsaved work');
-    const second = navigate();
+    const second = blockedNavigation();
     const next = await waitDialog();
     assert.notEqual(next.id, dialog.id);
-    await ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(next.id)}, decision: "accept"}, "agent-a")`);
     await second;
-    assert.equal(page.url(), 'http://localhost/next');
+    await ext.run(`dispatch("dialog_handle", {id: ${JSON.stringify(next.id)}, decision: "accept"}, "agent-a")`);
+    await page.waitForURL('http://localhost/next');
     assert.equal((await ext.run('dispatch("dialog_status", {}, "agent-a")')).dialog, null);
     await session.detach();
   } finally { await browser.close(); }

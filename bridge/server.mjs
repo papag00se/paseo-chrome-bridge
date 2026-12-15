@@ -27,6 +27,7 @@ import {
 } from "./constants.mjs";
 import { createGoogleCooldown, isGoogleSearch } from "./google-cooldown.mjs";
 import { fetchPage } from "./page-fetch.mjs";
+import { requireSilentChrome } from "./chrome-safety.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min, max) => Math.floor(min + Math.random() * Math.max(0, max - min));
@@ -54,12 +55,11 @@ async function doSearch(send, params) {
     thinkMinMs = 500,
     thinkMaxMs = 1500,
     limit = 10,
-    focus = false,
   } = params || {};
   if (!query || typeof query !== "string") throw new Error("query_required");
   const e = SEARCH_ENGINES[engine] || SEARCH_ENGINES.google;
 
-  await send("navigate", { url: e.url, waitMs: 15000, focus });
+  await send("navigate", { url: e.url, waitMs: 15000 });
   await sleep(jitter(thinkMinMs, thinkMaxMs));
   await send("type", { selector: e.box, text: query, clearFirst: true, perCharMinMs, perCharMaxMs });
   await sleep(jitter(200, 700));
@@ -100,6 +100,7 @@ export function createBridge({
   token = "",
   releaseGraceMs = SESSION_RELEASE_GRACE_MS,
   cooldown = createGoogleCooldown(),
+  verifyChrome = requireSilentChrome,
   log = (...a) => console.log(new Date().toISOString(), ...a),
 } = {}) {
   // ---- extension connection ------------------------------------------------
@@ -142,6 +143,8 @@ export function createBridge({
       if (!socket || socket.readyState !== socket.OPEN) {
         return reject(new Error("extension_not_connected"));
       }
+      try { verifyChrome(socket); }
+      catch (error) { return reject(error); }
       if (session && !profile) {
         const name = extensions.get(socket)?.profile;
         if (name) selectedProfiles.set(session, name);
@@ -153,7 +156,11 @@ export function createBridge({
         reject(new Error("extension_timeout"));
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer, socket });
-      socket.send(JSON.stringify({ id, cmd, params: params || {}, session }));
+      // Only the dedicated focus command may activate a tab/window. Older
+      // extensions interpreted this parameter on every ordinary command.
+      const safeParams = { ...params };
+      delete safeParams.focus;
+      socket.send(JSON.stringify({ id, cmd, params: safeParams, session }));
     });
   }
 
