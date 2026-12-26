@@ -217,7 +217,7 @@ The MCP surface includes `web_fill`, `web_select`, `web_scroll`, and `web_focus`
 
 ### Activating an update
 
-Reload the unpacked extension from `chrome://extensions`, then refresh/reconnect the agent's MCP server so it discovers the new tools and keyboard schema. Changes to `bridge/server.mjs` also require restarting the shared bridge; coordinate first because that affects other agents. A Chrome or Paseo daemon restart is unnecessary. Existing MCP server processes have already imported their tool definitions and do not hot-reload source edits. If your agent cannot refresh its MCP connection, start a fresh agent **after saving the current form**: ending the old agent releases its tab. Extension reload itself preserves the live-session tab mapping in `chrome.storage.session`.
+Reload the unpacked extension from `chrome://extensions`, then refresh/reconnect the agent's MCP server so it discovers the new tools and keyboard schema. Changes to `bridge/server.mjs` also require restarting the shared bridge; coordinate first because that affects other agents. A Chrome or Paseo daemon restart is unnecessary. Existing MCP server processes have already imported their tool definitions and do not hot-reload source edits. Save open forms and coordinate before reloading: Chrome clears `chrome.storage.session` on extension reload, so the bridge can lose its session-to-tab mapping even if the tabs themselves remain open. Ending an agent can also release its tab.
 
 ## Configuration
 
@@ -240,7 +240,9 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   session's ordinary commands strictly in order; dialog status and handling
   bypass the queue to unblock an interrupted command. Different sessions do not wait for each
   other. If a caller disconnects while its command is still queued, the command
-  is dropped, never executed.
+  is dropped, never executed. The MCP server also runs tool calls one at a time,
+  in the order they arrive, because calls made together could otherwise reach the
+  bridge swapped; a call cancelled while waiting never runs.
 - **Tabs survive MCP restarts and close after the agent ends.** The MCP server
   holds `GET /session?id=…` open for its whole life. The id comes from the agent
   (`PASEO_AGENT_ID`, then `PI_SESSION_ID` or `CLAUDE_SESSION_ID`; a random id only as
@@ -269,6 +271,9 @@ send `Authorization: Bearer <token>` on `/rpc` calls.
   demand. They never hijack the tab you are viewing, and never touch app/PWA
   windows (e.g. Discord installed as a Chrome web app). Use the explicit `focus` command to bring the agent's tab to the front; ordinary commands ignore a `focus` parameter.
 - `chrome.debugger` shows a persistent info bar while attached. Harmless.
+- A hidden tab does not draw on its own, and until it draws, Chrome holds back input already sent to it and `Page.captureScreenshot` can hang until the bridge times out. This is most reliable when the Chrome window is also off screen. Input commands and `screenshot` therefore run a minimal screencast, which keeps the tab drawing without showing or raising it, and input commands wait for a redraw before reporting success. The screencast's own frames can be out of date and are not used.
+- A mouse press on the tab a window is showing makes Chrome ask the desktop to raise that window (`xdg_activation_v1.activate` on Wayland). Compositors that obey, such as Hyprland with `focus_on_activate`, then move the keyboard into the agent's page while the user is typing elsewhere. Before `click`, `upload` and opening a search result, if the agent tab is showing in a window the user is not using, the bridge puts a temporary blank tab in front, so the agent tab briefly flickers out of view.
+- Chromium drops the debugger when another extension embeds a `chrome-extension://` frame (for example Bitwarden's autofill popup on field focus). While attached, the bridge removes such frames from the agent-owned HTTP(S) tab, including shadow roots, and stops doing so when it detaches, so the popup works again when you use the tab yourself. A popup that opens mid-command can still cut that command off: `fill`, `type` with `clearFirst`, `snapshot`, `screenshot` and `waitText` are repeated up to twice, since a password manager can open more than one; clicks, key presses, uploads and selects are never repeated. One of those is reported as done when the popup only interrupted the cleanup afterwards, and returns the error when it cut off the input itself, so inspect the page before retrying. Frames inside embedded documents are not covered.
 - MV3 service workers sleep when idle; the extension reconnects automatically
   and a `chrome.alarms` keep-alive plus bridge pings keep the socket live.
 - CDP `Emulation.setFocusEmulationEnabled` prepares the agent's tab before

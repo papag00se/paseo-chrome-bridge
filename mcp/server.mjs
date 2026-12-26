@@ -9,6 +9,7 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { registerBrowserTools } from "./browser-tools.mjs";
 import { VERSION } from "../bridge/constants.mjs";
@@ -130,6 +131,24 @@ function errorResult(err) {
 
 const server = new McpServer({ name: "chrome-bridge", version: VERSION });
 const piWebCompanion = process.argv.slice(2).includes("--pi-web-companion");
+
+// Calls made together must run in the order made. The SDK checks arguments
+// asynchronously and a simpler schema finishes first, which let a snapshot read
+// the page before the click ahead of it, so queue each call as it arrives.
+// Dialog controls have to get through while another call is blocked.
+let previousCall = Promise.resolve();
+const inOrder = (handler) => (request, extra) => {
+  if (request.params.name.startsWith("web_dialog_")) return handler(request, extra);
+  const result = previousCall.then(() => {
+    if (extra.signal.aborted) throw new Error("cancelled_before_it_ran");
+    return handler(request, extra);
+  });
+  previousCall = result.catch(() => {});
+  return result;
+};
+const setRequestHandler = server.server.setRequestHandler.bind(server.server);
+server.server.setRequestHandler = (schema, handler) =>
+  setRequestHandler(schema, schema === CallToolRequestSchema ? inOrder(handler) : handler);
 
 server.registerTool(
   "web_profile",

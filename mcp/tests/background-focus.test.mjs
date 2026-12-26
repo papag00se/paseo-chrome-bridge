@@ -44,7 +44,7 @@ for (const silent of [true, false]) test(`background actions and downloads prese
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="probe.txt"' });
         res.end('focus test');
       } else {
-        res.end(`<title>AgentTarget</title><button id="button" onclick="document.querySelector('#input').value='clicked'">Click</button><input id="input"><div id="editor" contenteditable="true"></div><button id="send" onclick="document.querySelector('#sent').textContent='sent'">Send</button><span id="sent"></span><button id="viewer" onclick="document.querySelector('#viewer-dialog').hidden=false">View image</button><div id="viewer-dialog" hidden><button id="blob-download" onclick="try { const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['image data'],{type:'image/png'}));a.download='image.png';window.blobDownloaded=true;a.click() } catch(e) { window.blobError=String(e) }">Download image</button></div><a id="download" href="/download">Download</a>`);
+        res.end(`<title>AgentTarget</title><button id="button" onclick="document.querySelector('#input').value='clicked'">Click</button><input id="input"><div id="editor" contenteditable="true"></div><button id="send" onclick="document.querySelector('#sent').textContent='sent'">Send</button><span id="sent"></span><button id="viewer" onclick="document.querySelector('#viewer-dialog').hidden=false">View image</button><div id="viewer-dialog" hidden><button id="blob-download" onclick="try { const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['image data'],{type:'image/png'}));a.download='image.png';window.blobDownloaded=true;a.click() } catch(e) { window.blobError=String(e) }">Download image</button></div><a id="download" href="/download">Download</a><button id="choose" onclick="document.querySelector('#file').click()">Choose</button><input id="file" type="file" hidden>`);
       }
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -62,14 +62,20 @@ for (const silent of [true, false]) test(`background actions and downloads prese
       resolve();
     }));
     const extension = path.join(dir, 'extension');
-    await cp(new URL('../../extension', import.meta.url), extension, { recursive: true });
+    await cp(process.env.BRIDGE_TEST_EXTENSION_PATH || new URL('../../extension', import.meta.url), extension, { recursive: true });
     const background = path.join(extension, 'background.js');
     const source = await readFile(background, 'utf8');
     assert.ok(source.includes('const BRIDGE_PORT = 8787;'));
     await writeFile(background, source.replace('const BRIDGE_PORT = 8787;', `const BRIDGE_PORT = ${port};`));
     const browserArgs = ['--ozone-platform=wayland', '--no-sandbox'];
+    // Sway ignores a request to raise a window that other compositors (Hyprland
+    // with focus_on_activate) obey, so record what the agent's Chromium asks for.
+    const waylandLog = path.join(dir, 'wayland.log');
+    const logged = path.join(dir, 'chromium-logged');
+    await writeFile(logged, `#!/bin/sh\nWAYLAND_DEBUG=client exec "${process.env.CHROMIUM_PATH || '/usr/bin/chromium'}" "$@" 2>>"${waylandLog}"\n`, { mode: 0o700 });
+    const raiseRequests = async () => ((await readFile(waylandLog, 'utf8')).match(/-> xdg_activation_v1[#@]\d+\.activate\(/g) || []).length;
     context = await chromium.launchPersistentContext(path.join(dir, 'profile'), {
-      executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: false, env,
+      executablePath: logged, headless: false, env,
       downloadsPath: path.join(dir, 'downloads'),
       args: [...browserArgs, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`, ...(silent ? ['--silent-debugger-extension-api'] : [])],
     });
@@ -115,9 +121,11 @@ for (const silent of [true, false]) test(`background actions and downloads prese
     assert.equal(await agentPage.locator('#sent').textContent(), 'sent');
     assert.equal(await agentPage.evaluate(() => window.blobDownloaded), true, `image download was initiated: ${await agentPage.evaluate(() => window.blobError)}`);
     assert.equal(await foreground.locator('input').inputValue(), 'untouched');
+    const requestsBeforeFocus = await raiseRequests();
     await command('focus');
     await pause(200);
     assert.match(focused().name, /AgentTarget/, 'explicit focus activates the agent tab');
+    assert.ok(await raiseRequests() > requestsBeforeFocus, 'raise requests are being recorded');
 
     otherBrowser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: false, env, args: browserArgs });
     const other = await otherBrowser.newPage();
@@ -127,6 +135,8 @@ for (const silent of [true, false]) test(`background actions and downloads prese
     await pause(100);
     const otherFocus = focused();
     assert.match(otherFocus.name, /OtherApplicationUnique/);
+    // The agent tab is now the one showing in its window.
+    const tabCount = context.pages().length;
     for (const [cmd, params] of [
       ['navigate', { url: `http://127.0.0.1:${port}/`, waitMs: 500 }],
       ['click', { selector: '#button' }],
@@ -134,12 +144,20 @@ for (const silent of [true, false]) test(`background actions and downloads prese
       ['click', { selector: '#viewer' }],
       ['click', { selector: '#blob-download' }],
       ['click', { selector: '#download' }],
+      ['upload', { selector: '#choose', path: path.join(dir, 'sway.conf') }],
       ['screenshot', {}],
     ]) {
+      const requests = await raiseRequests();
       await command(cmd, params);
       await pause(150);
       assert.deepEqual(focused(), otherFocus, `${cmd} must not focus Chrome from another window`);
+      assert.equal(await raiseRequests(), requests, `${cmd} must not ask the compositor to raise Chrome`);
     }
+    assert.equal(await agentPage.locator('#input').inputValue(), 'clicked', 'the click still lands');
+    assert.equal(await agentPage.locator('#file').evaluate(input => input.files.length), 1, 'the upload still lands');
+    assert.equal(context.pages().length, tabCount, 'no cover tab is left behind');
+    await pause(2500); // past the idle detach, so focus emulation cannot mask visibility
+    assert.equal(await agentPage.evaluate(() => document.visibilityState), 'visible', 'the agent tab is showing again');
   } finally {
     if (otherBrowser) await otherBrowser.close();
     if (context) await context.close();

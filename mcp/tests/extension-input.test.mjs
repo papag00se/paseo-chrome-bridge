@@ -21,6 +21,7 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
       onDetach: { addListener() {} },
       onEvent: { addListener(listener) { onEvent = listener; } },
       attach(target, version, cb) { calls.push(['attach', target]); cb(); },
+      detach(target, cb) { calls.push(['detach', target]); setTimeout(cb, 20); },
       sendCommand(target, method, params, cb) {
         calls.push([method, target, structuredClone(params)]);
         const result = failFocus && method === 'Emulation.setFocusEmulationEnabled'
@@ -38,6 +39,7 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
     } },
     tabs: {
       onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
       async create() { const id = nextTab++; tabs.add(id); calls.push(['create', id]); return { id }; },
       async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return { id, windowId: 91 }; },
       async remove(id) { tabs.delete(id); calls.push(['remove', id]); },
@@ -307,6 +309,16 @@ test('explicit focus reveals only the requesting agent tab, without navigating',
   assert.deepEqual(ext.calls.filter(([m]) => m === 'activate'), [['activate', {id: 7, active: true}]]);
   assert.deepEqual(ext.calls.filter(([m]) => m === 'focusWindow'), [['focusWindow', {id: 91, focused: true}]]);
   assert.equal(ext.calls.some(([m]) => m === 'Page.navigate'), false);
+});
+
+test('a command arriving during the idle detach runs on a fresh attachment', async () => {
+  const ext = extension({ send: async () => ({ result: { value: null } }) });
+  await ext.run('dispatch("key", {key: "a"}, "agent-a")');
+  const idle = ext.run('detachAll()');
+  await ext.run('dispatch("key", {key: "b"}, "agent-a")');
+  await idle;
+  const order = ext.calls.map(([method]) => method).filter(method => method === 'attach' || method === 'detach');
+  assert.deepEqual(order, ['attach', 'detach', 'attach']);
 });
 
 test('failed focus preparation rejects input, including on a cached attachment', async () => {

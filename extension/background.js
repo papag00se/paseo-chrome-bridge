@@ -67,7 +67,52 @@ function cdp(tabId, method, params = {}) {
   });
 }
 
+// Chromium drops the debugger as soon as another extension embeds a frame (a
+// password manager's autofill popup does this on field focus). Keep such frames
+// out of the agent tab, but only while the bridge is attached to it.
+// Runs in the page's isolated world, so it must be self-contained.
+function guardFrames() {
+  if (window.bridgeFrameGuard) return;
+  const own = chrome.runtime.getURL('');
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') check(record.target);
+      else for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) scan(node);
+    }
+  });
+  function check(element) {
+    if (element.localName === 'iframe' && /^chrome-extension:/i.test(element.src) && !element.src.startsWith(own)) return element.remove();
+    const shadow = element instanceof HTMLElement && chrome.dom.openOrClosedShadowRoot(element);
+    if (shadow) watch(shadow);
+  }
+  function scan(node) {
+    check(node);
+    for (const element of node.querySelectorAll('*')) check(element);
+  }
+  function watch(root) {
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+    for (const element of root.querySelectorAll('*')) check(element);
+  }
+  window.bridgeFrameGuard = observer;
+  watch(document);
+}
+
+function releaseFrames() {
+  window.bridgeFrameGuard?.disconnect();
+  delete window.bridgeFrameGuard;
+}
+
+async function inPage(tabId, func) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!/^https?:\/\//i.test(tab.url || '')) return;
+  // Error pages and browser-protected pages reject scripts. The debugger
+  // reports its own error there, so this must not fail the command.
+  await chrome.scripting.executeScript({ target: { tabId }, func, injectImmediately: true }).catch(() => {});
+}
+
 async function attach(tabId) {
+  await detaching.get(tabId);
+  await inPage(tabId, guardFrames);
   if (!attached.has(tabId)) {
     await new Promise((resolve, reject) => {
       chrome.debugger.attach({ tabId }, "1.3", () => {
@@ -85,6 +130,11 @@ async function attach(tabId) {
   await cdp(tabId, "Page.enable");
   await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
 }
+
+// A navigation replaces the document and the guard with it.
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status && attached.has(tabId)) inPage(tabId, guardFrames).catch(() => {});
+});
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId != null) {
@@ -108,16 +158,25 @@ function scheduleIdleDetach() {
   cancelIdleDetach();
   if (inFlight === 0) detachTimer = setTimeout(detachAll, 2000);
 }
+// A command can arrive while this is still detaching: stop as soon as one does,
+// and let attach() wait for a detach that has already started.
+const detaching = new Map(); // tabId -> pending detach
 async function detachAll() {
   for (const id of [...attached]) {
+    if (inFlight) return;
     if (dialogs.has(id)) continue;
-    await new Promise((r) =>
+    await inPage(id, releaseFrames).catch(() => {});
+    if (inFlight) return;
+    attached.delete(id);
+    const done = new Promise((r) =>
       chrome.debugger.detach({ tabId: id }, () => {
         void chrome.runtime.lastError;
         r();
       }),
     );
-    attached.delete(id);
+    detaching.set(id, done);
+    await done;
+    detaching.delete(id);
   }
 }
 
@@ -461,7 +520,7 @@ async function cmdUpload(tabId, p) {
     return { selected: true, mode: chooser.event.mode };
   } finally {
     fileChoosers.delete(tabId);
-    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false });
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(unlessDropped);
   }
 }
 
@@ -587,23 +646,71 @@ async function cmdOpenResult(tabId, p) {
   return { opened: info.title, target: info.href, viaFallback: !navigated, page: snap };
 }
 
+// A mouse press on the tab a window is showing makes Chrome ask the desktop to
+// bring that window forward, which takes the keyboard away from whatever the
+// user is typing in. Hidden tabs never ask, so put a blank tab in front while
+// pressing. A window the user is already in needs nothing.
+async function unseen(tabId, work) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active || (await chrome.windows.get(tab.windowId)).focused) return work();
+  // Creating a tab as active asks for the window too; switching to it does not.
+  const cover = await chrome.tabs.create({ windowId: tab.windowId, url: "about:blank", active: false });
+  try {
+    await chrome.tabs.update(cover.id, { active: true });
+    return await work();
+  } finally {
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    await chrome.tabs.remove(cover.id).catch(() => {});
+  }
+}
+
+// A hidden tab does not draw on its own, and until it draws Chrome holds back
+// input already sent to it and never finishes a screenshot. A screencast keeps
+// it drawing. Its own frames can be out of date and are not used, hence the
+// smallest size.
+async function drawing(tabId, work) {
+  await cdp(tabId, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 });
+  try {
+    return await work();
+  } finally {
+    await cdp(tabId, "Page.stopScreencast").catch(unlessDropped);
+  }
+}
+
+// Input is handled on the tab's next redraw, so wait for one before reporting
+// the command done. The timer covers a page that never redraws, and a failure
+// means the input already navigated away from the page.
+async function landed(tabId, result) {
+  await evaluate(tabId, "new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(() => done(true))); setTimeout(done, 2000, false); })").catch(() => {});
+  return result;
+}
+
+const input = (command) => (tabId, p) => drawing(tabId, async () => landed(tabId, await command(tabId, p)));
+
 const HANDLERS = {
   navigate: cmdNavigate,
   waitText: cmdWaitText,
-  type: cmdType,
-  fill: cmdFill,
-  select: cmdSelect,
+  type: input(cmdType),
+  fill: input(cmdFill),
+  select: input(cmdSelect),
   focus: cmdFocus,
-  key: cmdKey,
-  click: cmdClick,
-  upload: cmdUpload,
-  scroll: cmdScroll,
+  key: input(cmdKey),
+  click: (tabId, p) => unseen(tabId, () => input(cmdClick)(tabId, p)),
+  upload: (tabId, p) => unseen(tabId, () => input(cmdUpload)(tabId, p)),
+  scroll: input(cmdScroll),
   snapshot: cmdSnapshot,
   results: cmdResults,
-  openResult: cmdOpenResult,
-  screenshot: cmdScreenshot,
+  openResult: (tabId, p) => unseen(tabId, () => input(cmdOpenResult)(tabId, p)),
+  screenshot: (tabId) => drawing(tabId, () => cmdScreenshot(tabId)),
   eval: cmdEval,
 };
+
+const DROPPED = /Detached while handling command|Debugger is not attached|Cannot access a chrome-extension:\/\/ URL/i;
+// For cleanup after a command: a dropped debugger has nothing left to undo, and
+// its error must not turn a click that landed into a failure.
+const unlessDropped = (err) => { if (!DROPPED.test(err.message)) throw err; };
+const repeatable = (cmd, params) =>
+  ['fill', 'snapshot', 'screenshot', 'waitText'].includes(cmd) || (cmd === 'type' && params.clearFirst === true);
 
 async function dispatch(cmd, params = {}, session = "shared") {
   // Session lifecycle from the bridge: an agent ended, or the bridge lists the
@@ -631,8 +738,22 @@ async function dispatch(cmd, params = {}, session = "shared") {
   if (!h) throw new Error("unknown_command:" + cmd);
   const tabId = await tabFor(session);
   if (dialogs.has(tabId)) throw dialogBlockedError(dialogs.get(tabId));
-  await attach(tabId);
-  return failOnDialog(tabId, () => h(tabId, params));
+  const run = async () => {
+    await attach(tabId);
+    return failOnDialog(tabId, () => h(tabId, params));
+  };
+  // A popup another extension opens mid-command makes Chromium drop the
+  // debugger. The guard removes it on reattach. A password manager can open more
+  // than one (a button, then a list), so allow for two. Only commands that are
+  // safe to run again are repeated: a click or key press may already have landed.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err) {
+      if (attempt === 3 || !DROPPED.test(err.message) || !repeatable(cmd, params)) throw err;
+      attached.delete(tabId);
+    }
+  }
 }
 
 // ---------- bridge connection ----------
