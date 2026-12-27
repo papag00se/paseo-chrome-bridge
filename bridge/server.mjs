@@ -400,6 +400,14 @@ export function createBridge({
     ws.on("close", () => {
       log("extension disconnected");
       extensions.delete(ws);
+      // An extension reload or crash never answers what it was running, so
+      // fail those commands now instead of at their time limit.
+      for (const [id, entry] of pending) {
+        if (entry.socket !== ws) continue;
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        entry.reject(new Error("extension_disconnected_during_command: the browser extension restarted or was reloaded; the command may have partly run, so inspect the page before repeating it"));
+      }
       for (const [session, socket] of sessionSockets) if (socket === ws) sessionSockets.delete(session);
       if (extSocket === ws) {
         extSocket = [...extensions.keys()].at(-1) || null;
