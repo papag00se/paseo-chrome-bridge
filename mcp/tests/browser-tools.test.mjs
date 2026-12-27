@@ -133,10 +133,9 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
     assert.deepEqual(sessionLinks, [session]);
     await client.callTool({ name: "web_click", arguments: { selector: "#edit" } });
     assert.deepEqual(calls.at(-1), { method: "click", params: { selector: "#edit" }, session });
-    await client.callTool({name: 'web_click', arguments: {x: 10, y: 20, clickCount: 2}});
-    assert.deepEqual(calls.at(-1).params, {x: 10, y: 20, clickCount: 2});
+    // Clicks never take coordinates, only a selector.
     const beforeInvalidClick = calls.length;
-    for (const choice of [{}, {x: 10}, {selector: '#edit', x: 10, y: 20}]) {
+    for (const choice of [{}, {x: 10}, {x: 10, y: 20, clickCount: 2}]) {
       const invalid = await client.callTool({name: 'web_click', arguments: choice});
       assert.equal(invalid.isError, true);
     }
@@ -154,7 +153,7 @@ test("MCP stdio end-to-end: discovery, typed commands, image output, errors, ses
     assert.equal(calls.at(-1).method, 'scroll');
     assert.deepEqual(calls.at(-1).params, {selector: '#list', deltaX: 0, deltaY: 200});
     await client.callTool({ name: "web_type", arguments: { selector: "#url", text: "hello", clearFirst: true } });
-    assert.deepEqual(calls.at(-1).params, { selector: "#url", text: "hello", clearFirst: true, perCharMinMs: 10, perCharMaxMs: 25 });
+    assert.deepEqual(calls.at(-1).params, { selector: "#url", text: "hello", clearFirst: true });
     await client.callTool({ name: 'web_fill', arguments: {selector: '#history', text: 'Long work history. '.repeat(200)} });
     assert.deepEqual(calls.at(-1).params, {selector: '#history', text: 'Long work history. '.repeat(200)});
     assert.equal(calls.at(-1).method, 'fill');

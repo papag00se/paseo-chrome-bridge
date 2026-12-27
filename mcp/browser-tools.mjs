@@ -84,19 +84,13 @@ export function registerBrowserTools(server, { rpc, errorResult }) {
     return asText(result.value);
   });
 
-  register("web_click", "Click a visible, unobscured control using trusted browser input. Provide either a CSS selector from web_snapshot or x/y viewport coordinates from a fresh web_screenshot (not desktop coordinates). Supports left/right/middle and single/double/triple clicks. For native select options use web_select. This can change an account or submit a purchase: use only within the user's authorized task and obtain confirmation for consequential actions.", {
-    selector: selector.optional(),
-    x: z.number().min(0).optional(),
-    y: z.number().min(0).optional(),
+  register("web_click", "Click a visible, unobscured control by its CSS selector from web_snapshot, using trusted browser input like a person: the pointer travels a curved path to a random spot inside the control. Coordinates are not accepted. Clicks are spaced like a person's; a RATE_LIMITED result says how many seconds to wait before repeating the same call. Supports left/right/middle and single/double/triple clicks. For native select options use web_select. This can change an account or submit a purchase: use only within the user's authorized task and obtain confirmation for consequential actions.", {
+    selector,
     button: z.enum(['left', 'right', 'middle']).optional(),
     clickCount: z.number().int().min(1).max(3).optional(),
-  }, false, async params => {
-    const coordinates = params.x !== undefined || params.y !== undefined;
-    if ((params.selector !== undefined) === coordinates || (coordinates && (params.x === undefined || params.y === undefined))) throw new Error('provide_selector_or_coordinates');
-    return asText(await rpc("click", params));
-  });
+  }, false, async params => asText(await rpc("click", params)));
 
-  register("web_upload", "Click a visible upload control and select one local regular file through Chrome's intercepted file chooser, without using the desktop. The page may upload immediately: use only files and destinations explicitly authorized by the user. Do not upload secrets. A successful selection does not prove upload completion; inspect the page before retrying, especially after errors or timeouts. Does not support directory pickers, iframe controls or the File System Access API.", {
+  register("web_upload", "Click a visible upload control (a click, spaced like web_click) and select one local regular file through Chrome's intercepted file chooser, without using the desktop. The page may upload immediately: use only files and destinations explicitly authorized by the user. Do not upload secrets. A successful selection does not prove upload completion; inspect the page before retrying, especially after errors or timeouts. Does not support directory pickers, iframe controls or the File System Access API.", {
     selector,
     path: z.string().min(1).max(4096).describe("Absolute path of the authorized local file."),
   }, false, async ({ selector, path: filePath }) => {
@@ -106,19 +100,19 @@ export function registerBrowserTools(server, { rpc, errorResult }) {
     return asText(await rpc('upload', { selector, path: resolved }));
   });
 
-  register("web_scroll", "Scroll the page or a visible scrollable control using trusted wheel input. Positive deltaY scrolls down; deltaX scrolls right, in pixels. Provide selector to scroll a nested list or dialog; otherwise scroll at the viewport center. Inspect web_snapshot or a fresh web_screenshot afterward.", {
+  register("web_scroll", "Scroll the page or a visible scrollable control using trusted wheel input in notch-sized steps, after moving the pointer there. Positive deltaY scrolls down; deltaX scrolls right, in pixels. Provide selector to scroll a nested list or dialog; otherwise scroll at the viewport center. Inspect web_snapshot or a fresh web_screenshot afterward.", {
     selector: selector.optional(),
     deltaX: z.number().min(-10000).max(10000).default(0),
     deltaY: z.number().min(-10000).max(10000).default(0),
   }, false, async params => asText(await rpc('scroll', params)));
 
-  register("web_type", "Type into an editable field using trusted browser input. clearFirst replaces all text, including rich-text editors; empty text with clearFirst clears the field. For long replacements use web_fill; for native dropdowns use web_select. Does not press Enter. Typing may trigger autosave; do not enter passwords, payment credentials or other secrets through this tool. Let the user handle login.", {
+  register("web_type", "Type into an editable field using trusted key presses at a person's uneven pace, including the occasional typo corrected with Backspace; allow roughly 0.15 seconds per character. clearFirst replaces all text, including rich-text editors; empty text with clearFirst clears the field. For long replacements use web_fill; for native dropdowns use web_select. Does not press Enter. Typing may trigger autosave; do not enter passwords, payment credentials or other secrets through this tool. Let the user handle login.", {
     selector,
     text: z.string().max(1000),
     clearFirst: z.boolean().default(false),
-  }, false, async params => asText(await rpc("type", { ...params, perCharMinMs: 10, perCharMaxMs: 25 })));
+  }, false, async params => asText(await rpc("type", params)));
 
-  register("web_fill", "Replace the contents of a visible input, textarea, or rich-text editor using trusted input without the clipboard. Checks the rendered replacement, not the site's internal state; verify the resulting behavior and rich-text formatting. An error may still leave the field changed. Supports long text without per-character timeouts. May trigger autosave. Never enter passwords, payment credentials or other secrets; let the user handle login.", {
+  register("web_fill", "Replace the contents of a visible input, textarea, or rich-text editor by typing like a person (same pace and typo corrections as web_type, so long text takes minutes), without the clipboard. Checks the rendered replacement, not the site's internal state; verify the resulting behavior and rich-text formatting. An error may still leave the field changed. Supports up to 20,000 characters. May trigger autosave. Never enter passwords, payment credentials or other secrets; let the user handle login.", {
     selector,
     text: z.string().max(20000),
   }, false, async params => asText(await rpc("fill", params)));

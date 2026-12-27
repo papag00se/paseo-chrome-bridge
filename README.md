@@ -20,10 +20,11 @@ Give a Paseo agent access to your existing Chrome session through a local bridge
 | --- | --- |
 | Existing browser session | Work in your normal logged-in Chrome instead of launching a second profile |
 | Local transport | A Node bridge on `127.0.0.1` connects agents and the MV3 extension |
-| Browser MCP tools | Search, inspect, click controls or screenshot coordinates, select authorized files for upload, scroll nested menus, fill rich text, select dropdown options, use keyboard shortcuts, explicitly handle browser dialogs, and capture screenshots |
+| Browser MCP tools | Search, inspect, click controls, select authorized files for upload, scroll nested menus, fill rich text, select dropdown options, use keyboard shortcuts, explicitly handle browser dialogs, and capture screenshots |
 | Native plugin settings | Bridge status, extension status, and Start/Stop controls |
 | One tab per agent | Each agent works in its own background tab; ordinary calls run in order, dialog controls can unblock them, and explicit `web_focus` reveals its page to the user |
-| Google search pacing | Google searches from all agents are spaced out; agents get a clear "retry in N seconds" |
+| Human-like input | Curved pointer paths at uneven speed, random click spots inside each control, typing with a varied rhythm and corrected typos ([details](docs/REFERENCE.md#human-like-input)) |
+| Search and click pacing | Google searches from all agents, and each agent's clicks, are spaced out; agents get a clear "retry in N seconds" |
 | Companion utilities | Optional native desktop MCP tools and provider launch guards |
 
 ## How it fits
@@ -72,9 +73,9 @@ Call `web_profile` without arguments to list connected profiles and the current 
 
 ## Form controls
 
-Use `web_upload` with a visible upload control and an explicitly authorized local file to intercept its chooser without desktop input; selection may upload immediately and must be verified on the site. See the [upload guidance](docs/REFERENCE.md#uploading-files) for limits. Use `web_scroll` for nested menus/dialogs and browser-viewport coordinate clicks for custom controls without semantic selectors. Use `web_select` for native dropdowns; choose an exact label, value, or zero-based option index from `web_snapshot`. Selection is committed with trusted keyboard input and verified. `web_key` supports arrows, Home/End, PageUp/PageDown, Delete, Space, letters/digits, modifiers, and repetition. Use `web_fill` for long input/textarea/rich-text replacements; `web_type(clearFirst: true)` also clears rich text and handles empty replacements. Both check replacement results, but errors can leave a field changed, and rich-text formatting still needs inspection. Neither exposes passwords or uses the clipboard. Snapshots include checkbox/radio state and native option labels/selection, but never input values.
+Use `web_upload` with a visible upload control and an explicitly authorized local file to intercept its chooser without desktop input; selection may upload immediately and must be verified on the site. See the [upload guidance](docs/REFERENCE.md#uploading-files) for limits. Use `web_scroll` for nested menus/dialogs. Clicks take a selector only, never coordinates. Use `web_select` for native dropdowns; choose an exact label, value, or zero-based option index from `web_snapshot`. Selection is committed with trusted keyboard input and verified. `web_key` supports arrows, Home/End, PageUp/PageDown, Delete, Space, letters/digits, modifiers, and repetition. Use `web_fill` for long input/textarea/rich-text replacements (typed at a person's pace, so long text takes minutes); `web_type(clearFirst: true)` also clears rich text and handles empty replacements. Both check replacement results, but errors can leave a field changed, and rich-text formatting still needs inspection. Neither exposes passwords or uses the clipboard. Snapshots include checkbox/radio state and native option labels/selection, but never input values.
 
-After upgrading, **reload Chrome Bridge in `chrome://extensions`**, then refresh/reconnect the agent's MCP tools (or start a new agent). No Chrome or Paseo daemon restart is required. Existing MCP processes retain their old tool definitions until refreshed; ending an agent closes its own browser tab, so save any open form before ending/restarting the agent. Extension reload alone retains live-session tabs.
+After upgrading, **reload Chrome Bridge in `chrome://extensions`**, then refresh/reconnect the agent's MCP tools (or start a new agent). No Chrome or Paseo daemon restart is required. Existing MCP processes retain their old tool definitions until refreshed. Save open forms and coordinate with other agents before reloading: Chrome clears extension session storage on reload, so the bridge can lose its session-to-tab mapping even if the tab itself stays open. Ending an agent can also close its tab.
 
 ## Compatibility
 
@@ -90,6 +91,6 @@ The optional native desktop tools target Linux/Hyprland and are documented separ
 TMPDIR=/var/tmp node --test --test-concurrency=1 mcp/tests/*.test.mjs bridge/tests/*.test.mjs guard/*.test.mjs
 ```
 
-The background-focus regression uses `sway`, `swaymsg`, and Chromium in a separate headless Wayland session with a temporary profile; it does not use the desktop or the user's browser. The bridge checks Chrome's process using Linux `/proc` and `ss` before forwarding browser commands.
+The background-focus regression uses `sway`, `swaymsg`, and Chromium in a separate headless Wayland session with a temporary profile; it does not use the desktop or the user's browser. It also records Chromium's Wayland requests, so a click or upload that asks the compositor to raise the window fails even though `sway` ignores the request. The hidden-screenshot regression (screenshots and input on a hidden, off-screen tab) starts Chromium without Playwright, because Playwright keeps hidden tabs drawing and would hide the hang. The bridge checks Chrome's process using Linux `/proc` and `ss` before forwarding browser commands.
 
 [Full setup, MCP tools, and transport details →](docs/REFERENCE.md) · [Desktop MCP](mcp/DESKTOP.md) · [Provider guards](guard/README.md)

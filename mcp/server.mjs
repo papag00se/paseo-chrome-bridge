@@ -9,9 +9,10 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { registerBrowserTools } from "./browser-tools.mjs";
-import { VERSION } from "../bridge/constants.mjs";
+import { VERSION, typingAllowanceMs } from "../bridge/constants.mjs";
 
 const PORT = Number(process.env.BRIDGE_PORT || 8787);
 const TOKEN = process.env.BRIDGE_TOKEN || "";
@@ -48,13 +49,19 @@ function holdSession() {
 }
 
 class RateLimited extends Error {
-  constructor(retryAfterMs) {
+  constructor(retryAfterMs, reason) {
     super("RATE_LIMITED");
     this.retryAfterMs = retryAfterMs;
+    this.reason = reason;
   }
 }
 
-async function rpc(method, params = {}, timeoutMs = 120_000) {
+const RPC_TIMEOUT_MS = 120_000;
+// Long calls (typing at a person's pace) report progress this often, so hosts
+// that time out quiet calls keep waiting.
+const PROGRESS_INTERVAL_MS = 15_000;
+
+async function rpc(method, params = {}, timeoutMs = RPC_TIMEOUT_MS + typingAllowanceMs(params.text ?? params.query)) {
   holdSession();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -68,7 +75,7 @@ async function rpc(method, params = {}, timeoutMs = 120_000) {
     const body = await res.json().catch(() => null);
     if (res.status === 429) {
       const seconds = Number(res.headers.get("retry-after"));
-      throw new RateLimited(body?.retryAfterMs ?? (Number.isFinite(seconds) ? seconds * 1000 : 30_000));
+      throw new RateLimited(body?.retryAfterMs ?? (Number.isFinite(seconds) ? seconds * 1000 : 30_000), body?.reason);
     }
     if (!res.ok || !body || body.ok === false) {
       const detail = body?.error ? String(body.error) : `http ${res.status}`;
@@ -109,7 +116,13 @@ function dialogBlockedMessage(raw) {
 
 function errorResult(err) {
   let message = String(err?.message ?? err);
-  if (err instanceof RateLimited) {
+  if (err instanceof RateLimited && err.reason === "clicks") {
+    const seconds = Math.ceil(err.retryAfterMs / 1000);
+    message =
+      `RATE_LIMITED — retry in ${seconds} seconds. Clicks are coming in too fast: a person pauses between clicks, ` +
+      `so this agent's clicks are spaced by a random, human-like wait. The click was not made. Wait ${seconds} seconds ` +
+      `(for example run \`sleep ${seconds}\`), then make the same call again. Look at the page in the meantime if useful.`;
+  } else if (err instanceof RateLimited) {
     const seconds = Math.ceil(err.retryAfterMs / 1000);
     message =
       `RATE_LIMITED — retry in ${seconds} seconds. This is a temporary cooldown, not a failure. ` +
@@ -130,6 +143,34 @@ function errorResult(err) {
 
 const server = new McpServer({ name: "chrome-bridge", version: VERSION });
 const piWebCompanion = process.argv.slice(2).includes("--pi-web-companion");
+
+// Calls made together must run in the order made. The SDK checks arguments
+// asynchronously and a simpler schema finishes first, which let a snapshot read
+// the page before the click ahead of it, so queue each call as it arrives.
+// Dialog controls have to get through while another call is blocked.
+let previousCall = Promise.resolve();
+const inOrder = (handler) => (request, extra) => {
+  if (request.params.name.startsWith("web_dialog_")) return handler(request, extra);
+  const result = previousCall.then(() => {
+    if (extra.signal.aborted) throw new Error("cancelled_before_it_ran");
+    return handler(request, extra);
+  });
+  previousCall = result.catch(() => {});
+  return result;
+};
+// Waiting in the queue counts too: the call behind a long one is also quiet.
+const withProgress = (handler) => (request, extra) => {
+  const progressToken = request.params._meta?.progressToken;
+  if (progressToken === undefined) return handler(request, extra);
+  let progress = 0;
+  const timer = setInterval(() => {
+    extra.sendNotification({ method: "notifications/progress", params: { progressToken, progress: ++progress } }).catch(() => {});
+  }, PROGRESS_INTERVAL_MS);
+  return Promise.resolve(handler(request, extra)).finally(() => clearInterval(timer));
+};
+const setRequestHandler = server.server.setRequestHandler.bind(server.server);
+server.server.setRequestHandler = (schema, handler) =>
+  setRequestHandler(schema, schema === CallToolRequestSchema ? withProgress(inOrder(handler)) : handler);
 
 server.registerTool(
   "web_profile",

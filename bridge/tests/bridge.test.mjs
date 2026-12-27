@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { WebSocket } from "ws";
 import { createBridge } from "../server.mjs";
-import { createGoogleCooldown, isGoogleSearch } from "../google-cooldown.mjs";
+import { createCooldown, createGoogleCooldown, isGoogleSearch } from "../cooldowns.mjs";
 import { createChromeVerifier, requireSilentChrome } from "../chrome-safety.mjs";
 
 function chromeVerifier({ flagged = true, failure = null } = {}) {
@@ -23,8 +23,10 @@ function chromeVerifier({ flagged = true, failure = null } = {}) {
 
 // Starts a real bridge plus a stand-in extension on a real WebSocket. The
 // stand-in records every command and answers after `delayMs`.
-async function start({ cooldown, delayMs = 0, releaseGraceMs = 0, verifyChrome = chromeVerifier() } = {}) {
-  const bridge = createBridge({ cooldown, releaseGraceMs, verifyChrome, log: () => {} });
+// Clicks are not spaced unless a test asks for it.
+const unspacedClicks = () => createCooldown({ minIntervalMs: 0, jitterMs: 0 });
+async function start({ cooldown, clickCooldown = unspacedClicks, delayMs = 0, releaseGraceMs = 0, verifyChrome = chromeVerifier() } = {}) {
+  const bridge = createBridge({ cooldown, clickCooldown, releaseGraceMs, verifyChrome, log: () => {} });
   await new Promise((resolve) => bridge.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${bridge.server.address().port}`;
   const received = [];

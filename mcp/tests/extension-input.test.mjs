@@ -21,6 +21,7 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
       onDetach: { addListener() {} },
       onEvent: { addListener(listener) { onEvent = listener; } },
       attach(target, version, cb) { calls.push(['attach', target]); cb(); },
+      detach(target, cb) { calls.push(['detach', target]); setTimeout(cb, 20); },
       sendCommand(target, method, params, cb) {
         calls.push([method, target, structuredClone(params)]);
         const result = failFocus && method === 'Emulation.setFocusEmulationEnabled'
@@ -38,6 +39,7 @@ function extension(session, { failFocus = false, storage = {}, firstTab = 7, all
     } },
     tabs: {
       onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
       async create() { const id = nextTab++; tabs.add(id); calls.push(['create', id]); return { id }; },
       async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return { id, windowId: 91 }; },
       async remove(id) { tabs.delete(id); calls.push(['remove', id]); },
@@ -74,11 +76,13 @@ test('extension trusted input stays on its target without activating the foregro
     const session = await context.newCDPSession(page);
     const ext = extension(session);
     await ext.run('dispatch("click", {selector: "#go"}, "agent-a")');
-    await ext.run('dispatch("type", {selector: "#input", text: "hello", perCharMinMs: 0, perCharMaxMs: 0}, "agent-a")');
+    await ext.run('dispatch("type", {selector: "#input", text: "hello"}, "agent-a")');
     await ext.run('dispatch("key", {key: "Enter"}, "agent-a")');
     assert.deepEqual(await page.evaluate(() => clicks), [true]);
     assert.equal(await page.locator('#input').inputValue(), 'hello');
-    assert.deepEqual(await page.evaluate(() => keys), [['Enter', true]]);
+    // Typed with real key presses, possibly with a corrected slip, then Enter.
+    assert.deepEqual((await page.evaluate(() => keys)).at(-1), ['Enter', true]);
+    assert.ok((await page.evaluate(() => keys)).every(([, trusted]) => trusted));
     assert.equal(await foreground.locator('#other').inputValue(), 'untouched');
     assert.ok(ext.calls.filter(([m]) => m !== 'create').every(([, target]) => target.tabId === 7));
     assert.equal(ext.calls.filter(([method]) => method === 'attach').length, 1);
@@ -161,7 +165,7 @@ test('field replacement clears rich text and empty values without touching adjac
     </script>`);
     const session = await page.context().newCDPSession(page);
     const ext = extension(session);
-    await ext.run('dispatch("type", {selector: "#rich", text: "New heading\\nNew paragraph", clearFirst: true, perCharMinMs: 0, perCharMaxMs: 0}, "agent-a")');
+    await ext.run('dispatch("type", {selector: "#rich", text: "New heading\\nNew paragraph", clearFirst: true}, "agent-a")');
     assert.equal(await page.locator('#rich').innerText(), 'New heading\nNew paragraph');
     await ext.run('dispatch("type", {selector: "#plain", text: "", clearFirst: true}, "agent-a")');
     assert.equal(await page.locator('#plain').inputValue(), '');
@@ -169,19 +173,20 @@ test('field replacement clears rich text and empty values without touching adjac
     assert.equal(await page.locator('#number').inputValue(), '125');
     await assert.rejects(ext.run('dispatch("fill", {selector: "#short", text: "too long"}, "agent-a")'), /text_exceeds_field_maxlength/);
     assert.equal(await page.locator('#short').inputValue(), 'old');
-    const long = 'Detailed experience. '.repeat(500);
+    const long = 'Detailed experience. '.repeat(3);
     await ext.run(`dispatch("fill", {selector: "#history", text: ${JSON.stringify(long)}}, "agent-a")`);
     assert.equal(await page.locator('#history').inputValue(), long);
     assert.equal(await page.evaluate(() => historyState), long);
-    assert.deepEqual(await page.evaluate(() => inputs.filter(e => e.target === 'history' && e.type === 'insertText')), [{target: 'history', trusted: true, type: 'insertText'}]);
+    // Typed key by key: every character arrives as a trusted insertion.
+    assert.ok((await page.evaluate(() => inputs.filter(e => e.target === 'history' && e.type === 'insertText'))).length >= long.length);
     assert.equal(await page.evaluate(() => pastes), 0);
     const richText = 'First paragraph.\n\nSecond paragraph.\n\nFinal paragraph.';
     const previousCommands = ext.calls.filter(([method]) => method === 'Input.insertText').length;
     await ext.run(`dispatch("fill", {selector: "#rich", text: ${JSON.stringify(richText)}}, "agent-a")`);
-    // Contenteditable converts newlines into blocks and can emit multiple input
-    // events even though the bridge sends only one insertText command.
+    // Contenteditable converts newlines into blocks. No key types a line break,
+    // so each one is the only character inserted without a key press.
     assert.deepEqual((await page.locator('#rich').innerText()).split(/\n+/), ['First paragraph.', 'Second paragraph.', 'Final paragraph.']);
-    assert.equal(ext.calls.filter(([method]) => method === 'Input.insertText').length, previousCommands + 1);
+    assert.equal(ext.calls.filter(([method]) => method === 'Input.insertText').length, previousCommands + 4);
     assert.equal(await page.evaluate(() => pastes), 0);
     assert.equal(await page.locator('#other').inputValue(), 'untouched');
     assert.ok((await page.evaluate(() => inputs)).every(event => event.trusted));
@@ -202,7 +207,7 @@ test('replacement handles canceled clearing and reports rejected input', async (
       editor.addEventListener('input', e => { if (!editor.querySelector('span')) window.editorModel = [editor.innerText, e.isTrusted]; });
       editor.addEventListener('keydown', e => {
         keys.push([e.key, e.isTrusted]);
-        if (e.key === 'Backspace') {
+        if (e.key === 'Backspace' && editor.querySelector('span')) {
           e.preventDefault();
           getSelection().collapse(editor.querySelector('span').firstChild, 0);
         } else if (editor.textContent === 'Example placeholder' && getSelection().isCollapsed) {
@@ -220,10 +225,10 @@ test('replacement handles canceled clearing and reports rejected input', async (
     const ext = extension(session);
     for (const [command, text] of [['fill', 'https://example.com/story'], ['type', '🚀 ready']]) {
       await page.locator('#placeholder').evaluate(el => { el.innerHTML = '<span>Example placeholder</span>'; window.keys = []; });
-      await ext.run(`dispatch(${JSON.stringify(command)}, {selector: "#placeholder", text: ${JSON.stringify(text)}, clearFirst: true, perCharMinMs: 0, perCharMaxMs: 0}, "agent-a")`);
+      await ext.run(`dispatch(${JSON.stringify(command)}, {selector: "#placeholder", text: ${JSON.stringify(text)}, clearFirst: true}, "agent-a")`);
       assert.equal(await page.locator('#placeholder').innerText(), text);
       assert.deepEqual(await page.evaluate(() => editorModel), [text, true]);
-      assert.deepEqual(await page.evaluate(() => keys), [['Backspace', true], [Array.from(text)[0], true]]);
+      assert.deepEqual((await page.evaluate(() => keys)).slice(0, 2), [['Backspace', true], [Array.from(text)[0], true]]);
     }
     await assert.rejects(ext.run('dispatch("fill", {selector: "#protected", text: "Replacement"}, "agent-a")'), /field_clear_not_applied/);
     assert.equal(await page.locator('#protected').innerText(), 'Keep this value');
@@ -276,7 +281,7 @@ test('click rejects native options, hidden, disabled and obscured targets', asyn
   } finally { await browser.close(); }
 });
 
-test('viewport clicks and targeted scrolling support custom controls without desktop input', async () => {
+test('clicks and targeted scrolling support custom controls without desktop input or coordinates', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
   try {
     const page = await browser.newPage();
@@ -285,15 +290,12 @@ test('viewport clicks and targeted scrolling support custom controls without des
     </script>`);
     const session = await page.context().newCDPSession(page);
     const ext = extension(session);
-    const box = await page.locator('#custom').boundingBox();
-    await ext.run(`dispatch("click", {x: ${box.x + 20}, y: ${box.y + 20}, clickCount: 2}, "agent-a")`);
-    assert.deepEqual(await page.evaluate(() => clicks), [[true, 2]]);
+    await ext.run('dispatch("click", {selector: "#custom", clickCount: 2}, "agent-a")');
+    assert.deepEqual(await page.evaluate(() => clicks), [[true, 1], [true, 2]]);
     await ext.run('dispatch("scroll", {selector: "#list", deltaY: 200}, "agent-a")');
     await page.waitForFunction(() => document.querySelector('#list').scrollTop > 0);
     assert.equal(await page.evaluate(() => scrollY), 0);
-    await assert.rejects(ext.run('dispatch("click", {x: 99999, y: 20}, "agent-a")'), /coordinates_outside_viewport/);
-    await assert.rejects(ext.run('dispatch("click", {x: 20}, "agent-a")'), /invalid_coordinates/);
-    await assert.rejects(ext.run('dispatch("click", {selector: "#custom", x: 20, y: 20}, "agent-a")'), /provide_selector_or_coordinates/);
+    await assert.rejects(ext.run('dispatch("click", {x: 20, y: 20}, "agent-a")'), /selector_required/);
     await assert.rejects(ext.run('dispatch("scroll", {deltaY: 10001}, "agent-a")'), /invalid_scroll_delta/);
     await session.detach();
   } finally { await browser.close(); }
@@ -307,6 +309,16 @@ test('explicit focus reveals only the requesting agent tab, without navigating',
   assert.deepEqual(ext.calls.filter(([m]) => m === 'activate'), [['activate', {id: 7, active: true}]]);
   assert.deepEqual(ext.calls.filter(([m]) => m === 'focusWindow'), [['focusWindow', {id: 91, focused: true}]]);
   assert.equal(ext.calls.some(([m]) => m === 'Page.navigate'), false);
+});
+
+test('a command arriving during the idle detach runs on a fresh attachment', async () => {
+  const ext = extension({ send: async () => ({ result: { value: null } }) });
+  await ext.run('dispatch("key", {key: "a"}, "agent-a")');
+  const idle = ext.run('detachAll()');
+  await ext.run('dispatch("key", {key: "b"}, "agent-a")');
+  await idle;
+  const order = ext.calls.map(([method]) => method).filter(method => method === 'attach' || method === 'detach');
+  assert.deepEqual(order, ['attach', 'detach', 'attach']);
 });
 
 test('failed focus preparation rejects input, including on a cached attachment', async () => {

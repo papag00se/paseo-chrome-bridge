@@ -7,7 +7,8 @@
 // /rpc call and holds GET /session open while it lives; when that connection
 // drops (the agent exited for any reason), its tab is closed. Ordinary commands
 // within one session run in order; dialog controls bypass that queue. Different sessions run independently, except that
-// Google searches from all sessions share one spacing window (HTTP 429).
+// Google searches from all sessions share one spacing window, and each session's
+// clicks are spaced like a person's (both answer HTTP 429 with the wait).
 //
 // Nothing here is secret. Bind is 127.0.0.1 only. Optional shared token via
 // BRIDGE_TOKEN keeps other local users from driving your browser.
@@ -18,14 +19,14 @@ import { WebSocketServer } from "ws";
 import {
   DEFAULT_PORT,
   DEFAULT_SESSION,
-  EXTENSION_COMMAND_TIMEOUT_MS,
   EXTENSION_PING_INTERVAL_MS,
   HOST,
   MAX_BODY_BYTES,
   SESSION_RELEASE_GRACE_MS,
   VERSION,
+  extensionCommandTimeoutMs,
 } from "./constants.mjs";
-import { createGoogleCooldown, isGoogleSearch } from "./google-cooldown.mjs";
+import { createClickCooldown, createGoogleCooldown, isClick, isGoogleSearch } from "./cooldowns.mjs";
 import { fetchPage } from "./page-fetch.mjs";
 import { requireSilentChrome } from "./chrome-safety.mjs";
 
@@ -33,9 +34,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min, max) => Math.floor(min + Math.random() * Math.max(0, max - min));
 
 class RateLimited extends Error {
-  constructor(retryAfterMs) {
+  constructor(retryAfterMs, reason) {
     super("RATE_LIMITED");
     this.retryAfterMs = retryAfterMs;
+    this.reason = reason;
   }
 }
 
@@ -50,8 +52,6 @@ async function doSearch(send, params) {
   const {
     query,
     engine = "google",
-    perCharMinMs = 55,
-    perCharMaxMs = 180,
     thinkMinMs = 500,
     thinkMaxMs = 1500,
     limit = 10,
@@ -61,7 +61,7 @@ async function doSearch(send, params) {
 
   await send("navigate", { url: e.url, waitMs: 15000 });
   await sleep(jitter(thinkMinMs, thinkMaxMs));
-  await send("type", { selector: e.box, text: query, clearFirst: true, perCharMinMs, perCharMaxMs });
+  await send("type", { selector: e.box, text: query, clearFirst: true });
   await sleep(jitter(200, 700));
   await send("key", { key: "Enter" });
   await send("waitText", { text: "", timeoutMs: 8000 }).catch(() => {});
@@ -100,6 +100,7 @@ export function createBridge({
   token = "",
   releaseGraceMs = SESSION_RELEASE_GRACE_MS,
   cooldown = createGoogleCooldown(),
+  clickCooldown = createClickCooldown,
   verifyChrome = requireSilentChrome,
   log = (...a) => console.log(new Date().toISOString(), ...a),
 } = {}) {
@@ -121,7 +122,7 @@ export function createBridge({
   }
 
   // A windowless duplicate browser answers "No current window"; fall through to the next one.
-  async function sendToExtension(cmd, params, session, timeoutMs = EXTENSION_COMMAND_TIMEOUT_MS) {
+  async function sendToExtension(cmd, params, session, timeoutMs = extensionCommandTimeoutMs(cmd, params)) {
     const profile = selectedProfiles.get(session);
     const candidates = profile ? profileMatches(profile) : [null];
     let lastErr;
@@ -171,6 +172,7 @@ export function createBridge({
   const chains = new Map(); // session -> promise tail
   const live = new Map(); // session -> open /session connections
   const draining = new Map(); // session -> pending release timer (tab kept for reconnect)
+  const clickCooldowns = new Map(); // session -> spacing between its clicks
 
   function inSession(session, task, isAbandoned = () => false) {
     const result = (chains.get(session) || Promise.resolve()).then(() => {
@@ -196,6 +198,7 @@ export function createBridge({
       }
       selectedProfiles.delete(session);
       sessionSockets.delete(session);
+      clickCooldowns.delete(session);
     }).catch(() => {});
   }
 
@@ -234,12 +237,27 @@ export function createBridge({
     }
     if (isGoogleSearch(method, params)) {
       const slot = cooldown.acquire();
-      if (!slot.ok) throw new RateLimited(slot.retryAfterMs);
+      if (!slot.ok) throw new RateLimited(slot.retryAfterMs, "google_search");
     }
     const send = (cmd, p) => sendToExtension(cmd, p, session);
     if (method === "search") return doSearch(send, params);
     if (method === "fetch") return fetchPage(params, send);
+    if (isClick(method)) return click(method, params, session, send);
     return send(method, params);
+  }
+
+  // The next click waits from the end of this one, which itself takes a moment
+  // of pointer movement. A failed attempt counts too: the pointer still moved.
+  async function click(method, params, session, send) {
+    if (!clickCooldowns.has(session)) clickCooldowns.set(session, clickCooldown());
+    const spacing = clickCooldowns.get(session);
+    const wait = spacing.waitMs();
+    if (wait) throw new RateLimited(wait, "clicks");
+    try {
+      return await send(method, params);
+    } finally {
+      spacing.reserve();
+    }
   }
 
   // ---- HTTP control server (agent-facing) ------------------------------------
@@ -316,8 +334,11 @@ export function createBridge({
               {
                 ok: false,
                 error: "RATE_LIMITED",
+                reason: err.reason,
                 retryAfterMs: err.retryAfterMs,
-                message: `Google searches from all agents are spaced out. Retry after ${seconds}s.`,
+                message: err.reason === "clicks"
+                  ? `Clicks are coming in faster than a person clicks. Retry after ${seconds}s.`
+                  : `Google searches from all agents are spaced out. Retry after ${seconds}s.`,
               },
               { "retry-after": String(seconds) },
             );

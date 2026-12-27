@@ -67,7 +67,52 @@ function cdp(tabId, method, params = {}) {
   });
 }
 
+// Chromium drops the debugger as soon as another extension embeds a frame (a
+// password manager's autofill popup does this on field focus). Keep such frames
+// out of the agent tab, but only while the bridge is attached to it.
+// Runs in the page's isolated world, so it must be self-contained.
+function guardFrames() {
+  if (window.bridgeFrameGuard) return;
+  const own = chrome.runtime.getURL('');
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') check(record.target);
+      else for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) scan(node);
+    }
+  });
+  function check(element) {
+    if (element.localName === 'iframe' && /^chrome-extension:/i.test(element.src) && !element.src.startsWith(own)) return element.remove();
+    const shadow = element instanceof HTMLElement && chrome.dom.openOrClosedShadowRoot(element);
+    if (shadow) watch(shadow);
+  }
+  function scan(node) {
+    check(node);
+    for (const element of node.querySelectorAll('*')) check(element);
+  }
+  function watch(root) {
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+    for (const element of root.querySelectorAll('*')) check(element);
+  }
+  window.bridgeFrameGuard = observer;
+  watch(document);
+}
+
+function releaseFrames() {
+  window.bridgeFrameGuard?.disconnect();
+  delete window.bridgeFrameGuard;
+}
+
+async function inPage(tabId, func) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!/^https?:\/\//i.test(tab.url || '')) return;
+  // Error pages and browser-protected pages reject scripts. The debugger
+  // reports its own error there, so this must not fail the command.
+  await chrome.scripting.executeScript({ target: { tabId }, func, injectImmediately: true }).catch(() => {});
+}
+
 async function attach(tabId) {
+  await detaching.get(tabId);
+  await inPage(tabId, guardFrames);
   if (!attached.has(tabId)) {
     await new Promise((resolve, reject) => {
       chrome.debugger.attach({ tabId }, "1.3", () => {
@@ -85,6 +130,11 @@ async function attach(tabId) {
   await cdp(tabId, "Page.enable");
   await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
 }
+
+// A navigation replaces the document and the guard with it.
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status && attached.has(tabId)) inPage(tabId, guardFrames).catch(() => {});
+});
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId != null) {
@@ -108,16 +158,25 @@ function scheduleIdleDetach() {
   cancelIdleDetach();
   if (inFlight === 0) detachTimer = setTimeout(detachAll, 2000);
 }
+// A command can arrive while this is still detaching: stop as soon as one does,
+// and let attach() wait for a detach that has already started.
+const detaching = new Map(); // tabId -> pending detach
 async function detachAll() {
   for (const id of [...attached]) {
+    if (inFlight) return;
     if (dialogs.has(id)) continue;
-    await new Promise((r) =>
+    await inPage(id, releaseFrames).catch(() => {});
+    if (inFlight) return;
+    attached.delete(id);
+    const done = new Promise((r) =>
       chrome.debugger.detach({ tabId: id }, () => {
         void chrome.runtime.lastError;
         r();
       }),
     );
-    attached.delete(id);
+    detaching.set(id, done);
+    await done;
+    detaching.delete(id);
   }
 }
 
@@ -137,6 +196,7 @@ async function saveSessionTabs(map) {
 }
 
 chrome.tabs.onRemoved.addListener(async (id) => {
+  pointers.delete(id);
   const map = await loadSessionTabs();
   for (const [session, tabId] of map) if (tabId === id) map.delete(session);
   await saveSessionTabs(map);
@@ -199,8 +259,325 @@ async function evaluate(tabId, expression) {
   return r.result ? r.result.value : undefined;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 const jitter = (min, max) => Math.floor(min + Math.random() * Math.max(0, max - min));
+
+// ---------- human-like input ----------
+// Everything the bridge does with the mouse and keyboard is paced like a person.
+//
+// Pointer paths follow ghost-cursor (github.com/Xetera/ghost-cursor): a cubic
+// Bézier curve from wherever this tab's pointer is to a random spot inside the
+// target, with both control points on the same side of the straight line. Fitts's
+// law sets how long a move takes, so far or small targets take longer, and long
+// moves sometimes overshoot and come back. Speed is uneven within a move: a quick
+// start and a longer, slower arrival (a skewed minimum-jerk profile), a speed that
+// wanders from step to step, brief mid-move hesitations, and uneven event timing.
+//
+// Typing presses real keys (Shift included) with a varying rhythm: slower after
+// words and punctuation, the odd pause to think, and occasional slips (a
+// neighboring key, swapped or doubled letters) fixed with Backspace.
+
+const rand = (min, max) => min + Math.random() * (max - min);
+const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+const chance = (p) => Math.random() < p;
+// A normal deviate (Box–Muller).
+const gaussian = (mean = 0, sd = 1) =>
+  mean + sd * Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+
+const MOUSE_STEP_MS = 16; // a pointer event per frame, on average
+const MOUSE_OVERSHOOT_PX = 300; // moves longer than this may overshoot
+const MOUSE_OVERSHOOT_CHANCE = 0.35;
+const MOUSE_HESITATE_CHANCE = 0.03; // per step, mid-move
+const AIM_SAMPLES = 40; // random spots tried until one lands on the target
+const WHEEL_NOTCH_PX = 100;
+const TYPO_CHANCE = 0.025; // per letter or digit
+const TYPING_MEDIAN_MS = 115; // between key presses, before pauses
+
+const pointers = new Map(); // tabId -> {x, y}: this tab's pointer, in viewport pixels
+
+function bezier(p0, p1, p2, p3, t) {
+  const u = 1 - t;
+  const [a, b, c, d] = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+  return { x: a * p0.x + b * p1.x + c * p2.x + d * p3.x, y: a * p0.y + b * p1.y + c * p2.y + d * p3.y };
+}
+
+// Two control points on one side of the line, up to `spread` away from it.
+function controlPoints(from, to, spread) {
+  const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
+  const side = chance(0.5) ? 1 : -1;
+  const nx = (-dy / length) * side, ny = (dx / length) * side;
+  const point = () => {
+    const along = Math.random(), off = Math.random() * spread;
+    return { along, x: from.x + dx * along + nx * off, y: from.y + dy * along + ny * off };
+  };
+  return [point(), point()].sort((a, b) => a.along - b.along);
+}
+
+// How far along the curve the pointer is after each step, ending at 1.
+function unevenProgress(steps) {
+  const skew = rand(0.65, 0.95); // top speed comes before halfway
+  let speed = 1, previous = 0;
+  const increments = [];
+  for (let i = 1; i <= steps; i++) {
+    const t = (i / steps) ** skew;
+    const s = 10 * t ** 3 - 15 * t ** 4 + 6 * t ** 5;
+    // Wanders, but drifts back toward the planned speed.
+    speed = clamp(speed ** 0.75 * Math.exp(gaussian(0, 0.3)), 0.3, 2.5);
+    increments.push((s - previous) * speed);
+    previous = s;
+  }
+  const total = increments.reduce((a, b) => a + b, 0);
+  let sum = 0;
+  return increments.map((d) => (sum += d) / total);
+}
+
+async function pointerTo(tabId, p, viewport) {
+  const at = { x: Math.round(clamp(p.x, 0, viewport.width - 1)), y: Math.round(clamp(p.y, 0, viewport.height - 1)) };
+  const current = pointers.get(tabId);
+  if (current && current.x === at.x && current.y === at.y) return;
+  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", ...at });
+  pointers.set(tabId, at);
+}
+
+async function glide(tabId, from, to, { width, spread, viewport }) {
+  const distance = Math.hypot(to.x - from.x, to.y - from.y);
+  if (distance < 2) return pointerTo(tabId, to, viewport);
+  const [c1, c2] = controlPoints(from, to, spread ?? clamp(distance * rand(0.15, 0.5), 2, 200));
+  const duration = rand(0.85, 1.3) * (rand(60, 130) + 140 * Math.log2(distance / Math.max(width, 8) + 1));
+  const steps = Math.max(5, Math.round(duration / MOUSE_STEP_MS));
+  const progress = unevenProgress(steps);
+  const start = Date.now();
+  let due = 0;
+  for (let i = 0; i < steps; i++) {
+    const last = i === steps - 1;
+    due += clamp(gaussian(duration / steps, (duration / steps) * 0.4), 3, 60);
+    if (!last && i > steps * 0.2 && i < steps * 0.8 && chance(MOUSE_HESITATE_CHANCE)) due += rand(40, 160);
+    await sleep(start + due - Date.now());
+    const p = bezier(from, c1, c2, to, progress[i]);
+    // A hand is never perfectly steady, except where it lands.
+    await pointerTo(tabId, last ? to : { x: p.x + gaussian(0, 0.6), y: p.y + gaussian(0, 0.6) }, viewport);
+  }
+}
+
+async function moveTo(tabId, target) {
+  const { viewport } = target;
+  const from = pointers.get(tabId) ?? { x: viewport.width * rand(0.2, 0.8), y: viewport.height * rand(0.2, 0.8) };
+  const dx = target.x - from.x, dy = target.y - from.y, distance = Math.hypot(dx, dy);
+  if (distance > MOUSE_OVERSHOOT_PX && chance(MOUSE_OVERSHOOT_CHANCE)) {
+    const reach = Math.min(distance * rand(0.04, 0.12), 80);
+    const angle = Math.random() * 2 * Math.PI, off = 18 * Math.sqrt(Math.random());
+    const past = { x: target.x + (dx / distance) * reach + Math.cos(angle) * off, y: target.y + (dy / distance) * reach + Math.sin(angle) * off };
+    await glide(tabId, from, past, { width: 100, viewport });
+    await sleep(rand(40, 140));
+    return glide(tabId, pointers.get(tabId), target, { width: target.width, spread: rand(2, 10), viewport });
+  }
+  return glide(tabId, from, target, { width: target.width, viewport });
+}
+
+// Runs in the page, so it must be self-contained. Brings the element into view
+// when less than half of it shows, then returns the first of the extension's
+// random samples that lands on the element itself. A sample is [u, zx, zy]: u
+// picks one of the element's boxes by area (a link can wrap onto two lines), and
+// zx, zy are normal deviates around that box's center.
+function aimInPage(el, samples) {
+  if (!el) throw new Error('selector_not_found');
+  if (el instanceof HTMLOptionElement) throw new Error('use_web_select_for_native_options');
+  if (el.matches(':disabled,[aria-disabled="true"]')) throw new Error('control_disabled');
+  const rects = () => [...el.getClientRects()].filter((r) => r.width && r.height);
+  if (!rects().length || getComputedStyle(el).visibility === 'hidden') throw new Error('control_not_visible');
+  const showing = () => rects()
+    .map((r) => ({ left: Math.max(0, r.left), top: Math.max(0, r.top), right: Math.min(innerWidth, r.right), bottom: Math.min(innerHeight, r.bottom) }))
+    .filter((b) => b.right - b.left >= 1 && b.bottom - b.top >= 1);
+  const area = (boxes) => boxes.reduce((sum, b) => sum + (b.right - b.left) * (b.bottom - b.top), 0);
+  const whole = Math.min(area(rects()), innerWidth * innerHeight);
+  if (area(showing()) < whole / 2) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const boxes = showing();
+  const total = area(boxes);
+  for (const [u, zx, zy] of boxes.length ? samples : []) {
+    let pick = u * total, box = boxes[boxes.length - 1];
+    for (const b of boxes) {
+      const a = (b.right - b.left) * (b.bottom - b.top);
+      if (pick < a) { box = b; break; }
+      pick -= a;
+    }
+    const w = box.right - box.left, h = box.bottom - box.top;
+    const x = Math.round(box.left + w / 2 + (zx * w) / 5), y = Math.round(box.top + h / 2 + (zy * h) / 5);
+    // Off the very edge, where borders and rounded corners are.
+    const insetX = Math.min(w * 0.12, 8), insetY = Math.min(h * 0.12, 8);
+    if (x < box.left + insetX || x > box.right - insetX || y < box.top + insetY || y > box.bottom - insetY) continue;
+    const hit = document.elementFromPoint(x, y);
+    if (hit && (hit === el || el.contains(hit))) return { x, y, width: Math.min(w, h), viewport: { width: innerWidth, height: innerHeight } };
+  }
+  throw new Error('control_obscured');
+}
+
+// `find` is a page expression for the element.
+function aim(tabId, find) {
+  const samples = Array.from({ length: AIM_SAMPLES }, () => [Math.random(), gaussian(), gaussian()]);
+  return evaluate(tabId, `(${aimInPage})(${find}, ${JSON.stringify(samples)})`);
+}
+
+// Moves the pointer onto the element. The element can move meanwhile (a layout
+// shift, a menu opening on hover), so aim again if it left the pointer.
+async function pointAt(tabId, find) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const target = await aim(tabId, find);
+    await moveTo(tabId, target);
+    const still = await evaluate(tabId, `((el) => { const hit = document.elementFromPoint(${target.x}, ${target.y}); return !!el && !!hit && (hit === el || el.contains(hit)); })(${find})`);
+    if (still) return target;
+  }
+  throw new Error('control_moved_away_from_pointer');
+}
+
+const BUTTON_BITS = { left: 1, right: 2, middle: 4 };
+
+async function clickElement(tabId, find, button = 'left', clickCount = 1) {
+  const { x, y } = await pointAt(tabId, find);
+  await sleep(rand(60, 220)); // settle on the target before pressing
+  for (let n = 1; n <= clickCount; n++) {
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: BUTTON_BITS[button], clickCount: n });
+    await sleep(clamp(gaussian(85, 25), 40, 170));
+    await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: n });
+    if (n < clickCount) await sleep(rand(70, 150));
+  }
+}
+
+// US layout. A shifted character names the key it shares.
+const SHIFTED = { '~': '`', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/' };
+const PUNCTUATION_KEYS = { '`': ['Backquote', 192], '-': ['Minus', 189], '=': ['Equal', 187], '[': ['BracketLeft', 219], ']': ['BracketRight', 221], '\\': ['Backslash', 220], ';': ['Semicolon', 186], "'": ['Quote', 222], ',': ['Comma', 188], '.': ['Period', 190], '/': ['Slash', 191] };
+// Keys a finger slips onto. Digits slip only to digits, so a number field accepts the slip.
+const NEARBY_KEYS = {
+  q: 'wa', w: 'qeas', e: 'wrsd', r: 'etdf', t: 'ryfg', y: 'tugh', u: 'yihj', i: 'uojk', o: 'ipkl', p: 'ol',
+  a: 'qwsz', s: 'weadzx', d: 'erfsxc', f: 'rtgdcv', g: 'tyhfvb', h: 'yujgbn', j: 'uikhnm', k: 'iojlm', l: 'opk',
+  z: 'asx', x: 'zsdc', c: 'xdfv', v: 'cfgb', b: 'vghn', n: 'bhjm', m: 'njk',
+  1: '2', 2: '13', 3: '24', 4: '35', 5: '46', 6: '57', 7: '68', 8: '79', 9: '80', 0: '9',
+};
+const MODIFIER_KEYS = { Alt: { key: 'Alt', code: 'AltLeft', keyCode: 18 }, Control: { key: 'Control', code: 'ControlLeft', keyCode: 17 }, Meta: { key: 'Meta', code: 'MetaLeft', keyCode: 91 }, Shift: { key: 'Shift', code: 'ShiftLeft', keyCode: 16 } };
+
+// The key that types `ch`, or null when no key on the layout does.
+function keyFor(ch) {
+  if (ch === ' ') return { key: ' ', code: 'Space', keyCode: 32, text: ' ', shift: false };
+  if (/^[a-zA-Z]$/.test(ch)) return { key: ch, code: 'Key' + ch.toUpperCase(), keyCode: ch.toUpperCase().charCodeAt(0), text: ch, shift: ch !== ch.toLowerCase() };
+  const base = SHIFTED[ch] ?? ch;
+  const [code, keyCode] = /^[0-9]$/.test(base) ? ['Digit' + base, base.charCodeAt(0)] : PUNCTUATION_KEYS[base] || [];
+  return code ? { key: ch, code, keyCode, text: ch, shift: base !== ch } : null;
+}
+
+const dwell = () => clamp(gaussian(80, 22), 35, 170); // how long a key stays down
+
+// Presses and releases one key, holding the modifiers it needs around it.
+async function tap(tabId, k, modifierNames = [], command) {
+  const names = [...new Set([...modifierNames, ...(k.shift ? ['Shift'] : [])])];
+  let modifiers = 0;
+  for (const name of names) {
+    modifiers |= MODIFIERS[name];
+    const m = MODIFIER_KEYS[name];
+    await cdp(tabId, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode, modifiers });
+    await sleep(rand(25, 70));
+  }
+  const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.keyCode, modifiers };
+  // Ctrl, Alt and Meta chords type nothing.
+  const typed = k.text && !(modifiers & 7) ? { text: k.text, unmodifiedText: k.text } : {};
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...typed, ...(command ? { commands: [command] } : {}) });
+  await sleep(dwell());
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  for (const name of names.reverse()) {
+    await sleep(rand(10, 50));
+    modifiers &= ~MODIFIERS[name];
+    const m = MODIFIER_KEYS[name];
+    await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode, modifiers });
+  }
+}
+
+// Holding a key down: one press, then the keyboard's own repeats.
+async function hold(tabId, k, presses) {
+  const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.keyCode };
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base });
+  for (let i = 1; i < presses; i++) {
+    await sleep(i === 1 ? rand(250, 450) : rand(28, 42));
+    await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, autoRepeat: true });
+  }
+  await sleep(dwell());
+  await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+}
+
+// Characters no key types (emoji, accents, line breaks) arrive as one insertion,
+// as from an input method.
+async function typeChar(tabId, ch) {
+  const k = keyFor(ch);
+  if (k) await tap(tabId, k);
+  else await cdp(tabId, "Input.insertText", { text: ch });
+}
+
+// The time from one key press to the next.
+function keyGap(previous, pace) {
+  let ms = Math.exp(gaussian(Math.log(TYPING_MEDIAN_MS), 0.35)) * pace;
+  if (previous === ' ') ms += rand(0, 90); // starting a word
+  if (/[.,;:!?]/.test(previous)) ms += rand(80, 350);
+  if (chance(0.02)) ms += rand(300, 1100); // a moment to think
+  return clamp(ms, 30, 2500);
+}
+
+// The wrong keys a person might hit at position i before noticing, or null.
+function slipAt(chars, i) {
+  const ch = chars[i], next = chars[i + 1];
+  const nearby = NEARBY_KEYS[ch.toLowerCase()];
+  if (!nearby) return null;
+  const kind = Math.random();
+  if (kind < 0.2 && next && /^[a-zA-Z]$/.test(next) && next !== ch) return [next, ch]; // swapped
+  if (kind < 0.3) return [ch, ch]; // doubled
+  let wrong = nearby[Math.floor(Math.random() * nearby.length)];
+  if (ch !== ch.toLowerCase()) wrong = wrong.toUpperCase();
+  // Sometimes noticed only a key or two later.
+  const slip = [wrong];
+  for (let k = 1; k <= 2 && chars[i + k] && keyFor(chars[i + k]) && chance(0.4); k++) slip.push(chars[i + k]);
+  return slip;
+}
+
+const fieldTextExpression = (sel) => `(() => {
+  const el = document.querySelector(${JSON.stringify(sel)});
+  if (!el || document.activeElement !== el) throw new Error('field_changed_during_input');
+  return el.isContentEditable ? el.innerText.replace(/\u00a0/g, ' ') : el.value;
+})()`;
+
+// Slips are made only where Backspace reliably undoes them: not where the field
+// fills in suggested text after the caret (Backspace would remove that instead),
+// and not where a slip could hit the field's length limit.
+const slipsSafeExpression = (sel, length) => `(() => {
+  const el = document.querySelector(${JSON.stringify(sel)});
+  if (!el || document.activeElement !== el) throw new Error('field_changed_during_input');
+  if (/^(inline|both)$/i.test(el.getAttribute('aria-autocomplete') || '')) return false;
+  if (el.isContentEditable) return true;
+  const selected = (el.selectionEnd ?? 0) - (el.selectionStart ?? 0);
+  return el.maxLength < 0 || el.value.length - selected + ${length} + 3 <= el.maxLength;
+})()`;
+
+async function typeLikeAPerson(tabId, sel, text) {
+  const chars = Array.from(text);
+  if (!chars.length) return;
+  const pace = rand(0.8, 1.25); // some days are faster than others
+  const slips = chars.length >= 4 && (await evaluate(tabId, slipsSafeExpression(sel, chars.length)));
+  let last = Date.now(), previous = '';
+  const press = async (gap, action) => {
+    await sleep(last + gap - Date.now());
+    last = Date.now();
+    await action();
+  };
+  for (let i = 0; i < chars.length; i++) {
+    const slip = slips && i > 0 && chance(TYPO_CHANCE) && slipAt(chars, i);
+    if (slip) {
+      const before = await evaluate(tabId, fieldTextExpression(sel));
+      for (const ch of slip) await press(keyGap(previous, pace), () => typeChar(tabId, ch));
+      await sleep(rand(250, 700)); // noticing
+      for (const _ of slip) await press(rand(70, 150), () => tap(tabId, KEYMAP.Backspace));
+      if ((await evaluate(tabId, fieldTextExpression(sel))) !== before) throw new Error('typo_correction_not_applied');
+      await sleep(rand(80, 250));
+      last = Date.now();
+    }
+    await press(keyGap(previous, pace), () => typeChar(tabId, chars[i]));
+    previous = chars[i];
+  }
+}
 
 // ---------- command implementations ----------
 async function cmdNavigate(tabId, p) {
@@ -275,10 +652,7 @@ async function cmdType(tabId, p) {
           if (!selection.isCollapsed || !el.contains(selection.anchorNode)) throw new Error('field_clear_not_applied');
         }
       })()`);
-      const keyCode = /^[a-zA-Z0-9]$/.test(first) ? first.toUpperCase().charCodeAt(0) : 0;
-      const key = { key: first, code: keyCode ? (/^[0-9]$/.test(first) ? 'Digit' : 'Key') + first.toUpperCase() : 'Unidentified', windowsVirtualKeyCode: keyCode };
-      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...key, text: first, unmodifiedText: first });
-      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+      await tap(tabId, keyFor(first) || { key: first, code: 'Unidentified', keyCode: 0, text: first });
       const initialized = await evaluate(tabId, `(() => {
         const el = document.querySelector(${JSON.stringify(sel)});
         if (!el || document.activeElement !== el) throw new Error('field_changed_during_clear');
@@ -288,12 +662,7 @@ async function cmdType(tabId, p) {
       remainder = text.slice(first.length);
     }
   }
-  const min = p.perCharMinMs ?? 55;
-  const max = p.perCharMaxMs ?? 180;
-  for (const chunk of p.instant ? [remainder] : remainder) {
-    if (chunk) await cdp(tabId, "Input.insertText", { text: chunk });
-    if (!p.instant) await sleep(jitter(min, max));
-  }
+  await typeLikeAPerson(tabId, sel, remainder);
   if (p.clearFirst) {
     const applied = await evaluate(tabId, `(() => {
       const el = document.querySelector(${JSON.stringify(sel)});
@@ -340,18 +709,13 @@ async function cmdKey(tabId, p) {
   const modifiers = (p.modifiers ?? []).reduce((bits, m) => bits | MODIFIERS[m], 0);
   const repeat = p.repeat ?? 1;
   if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) throw new Error('invalid_repeat');
-  const base = { windowsVirtualKeyCode: k.keyCode, key: k.key, code: k.code, modifiers };
   // Google and other JS-heavy forms may ignore rawKeyDown for Enter. A normal
   // keyDown is the browser event path that triggers the focused form's submit.
   // Only a bare Control or Meta chord is an edit shortcut (Shift/Alt variants are different commands).
   const command = modifiers === MODIFIERS.Control || modifiers === MODIFIERS.Meta ? EDIT_COMMANDS[String(p.key).toLowerCase()] : undefined;
   for (let i = 0; i < repeat; i++) {
-    await cdp(tabId, "Input.dispatchKeyEvent", {
-      type: "keyDown", ...base,
-      ...(k.text && !(modifiers & 7) ? { text: k.text, unmodifiedText: k.text } : {}),
-      ...(command ? { commands: [command] } : {}),
-    });
-    await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    if (i) await sleep(rand(70, 190));
+    await tap(tabId, k, p.modifiers ?? [], command);
   }
   return { key: p.key, modifiers: p.modifiers ?? [], repeat };
 }
@@ -378,8 +742,12 @@ async function cmdSelect(tabId, p) {
     // Keep selection in the native popup until Enter, so controlled forms see
     // one committed change, not every intermediate option (and autosave).
     await cmdKey(tabId, { key: 'ArrowDown', modifiers: ['Alt'] });
+    await sleep(rand(150, 400));
     await cmdKey(tabId, { key: 'Home' });
-    for (let i = 0; i < target.steps; i++) await cmdKey(tabId, { key: 'ArrowDown' });
+    // A person holds the arrow down to go far through a long list.
+    if (target.steps > 5) await hold(tabId, KEYMAP.ArrowDown, target.steps);
+    else for (let i = 0; i < target.steps; i++) await cmdKey(tabId, { key: 'ArrowDown' });
+    await sleep(rand(150, 400));
     await cmdKey(tabId, { key: 'Enter' });
   }
   const selected = await evaluate(tabId, `(() => {
@@ -392,7 +760,7 @@ async function cmdSelect(tabId, p) {
 }
 
 async function cmdFill(tabId, p) {
-  return cmdType(tabId, { ...p, clearFirst: true, instant: true });
+  return cmdType(tabId, { ...p, clearFirst: true });
 }
 
 async function cmdFocus(tabId) {
@@ -402,45 +770,16 @@ async function cmdFocus(tabId) {
   return { focused: true };
 }
 
-async function pointerTarget(tabId, p) {
-  const coordinates = p.x !== undefined || p.y !== undefined;
-  if ((p.selector !== undefined) === coordinates) throw new Error('provide_selector_or_coordinates');
-  if (coordinates) {
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error('invalid_coordinates');
-    const inside = await evaluate(tabId, `${p.x} >= 0 && ${p.y} >= 0 && ${p.x} < innerWidth && ${p.y} < innerHeight`);
-    if (!inside) throw new Error('coordinates_outside_viewport');
-    return {x: p.x, y: p.y};
-  }
-  const rect = await evaluate(
-    tabId,
-    `(() => { const el = document.querySelector(${JSON.stringify(
-      p.selector,
-    )}); if (!el) return null;
-      if (el instanceof HTMLOptionElement) throw new Error('use_web_select_for_native_options');
-      if (el.matches(':disabled,[aria-disabled="true"]')) throw new Error('control_disabled');
-      el.scrollIntoView({block:'center', behavior:'instant'});
-      const r = el.getBoundingClientRect();
-      if (!r.width || !r.height || getComputedStyle(el).visibility === 'hidden') throw new Error('control_not_visible');
-      const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
-      const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-      const hit = document.elementFromPoint(x, y);
-      if (!hit || !(hit === el || el.contains(hit))) throw new Error('control_obscured');
-      return {x, y}; })()`,
-  );
-  if (!rect) throw new Error("selector_not_found");
-  return rect;
-}
+const bySelector = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
 
+// Clicks always aim at an element, never at coordinates.
 async function cmdClick(tabId, p) {
   const button = p.button ?? 'left';
   const clickCount = p.clickCount ?? 1;
+  if (typeof p.selector !== 'string' || !p.selector) throw new Error('selector_required');
   if (!['left', 'right', 'middle'].includes(button) || !Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) throw new Error('invalid_click');
-  const rect = await pointerTarget(tabId, p);
-  const opts = { x: rect.x, y: rect.y, button, clickCount };
-  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...opts });
-  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...opts });
-  return p.selector !== undefined ? { clicked: p.selector } : {clicked: rect};
+  await clickElement(tabId, bySelector(p.selector), button, clickCount);
+  return { clicked: p.selector };
 }
 
 async function cmdUpload(tabId, p) {
@@ -461,16 +800,23 @@ async function cmdUpload(tabId, p) {
     return { selected: true, mode: chooser.event.mode };
   } finally {
     fileChoosers.delete(tabId);
-    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false });
+    await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(unlessDropped);
   }
 }
 
 async function cmdScroll(tabId, p) {
   const deltaX = p.deltaX ?? 0, deltaY = p.deltaY ?? 0;
   if (![deltaX, deltaY].every(n => Number.isFinite(n) && Math.abs(n) <= 10000)) throw new Error('invalid_scroll_delta');
-  const rect = p.selector !== undefined ? await pointerTarget(tabId, {selector: p.selector})
-    : await evaluate(tabId, '({x: innerWidth / 2, y: innerHeight / 2})');
-  await cdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseWheel', ...rect, deltaX, deltaY});
+  // Over the control, or anywhere around the middle of the page.
+  const { x, y } = await pointAt(tabId, p.selector !== undefined ? bySelector(p.selector) : 'document.documentElement');
+  // A wheel turns in notches, in short bursts with a pause to reposition the finger.
+  const notches = Math.max(1, Math.ceil(Math.max(Math.abs(deltaX), Math.abs(deltaY)) / WHEEL_NOTCH_PX));
+  let burst = jitter(3, 8);
+  for (let i = 0; i < notches; i++) {
+    if (i) await sleep(--burst ? rand(25, 80) : rand(180, 450));
+    if (!burst) burst = jitter(3, 8);
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: deltaX / notches, deltaY: deltaY / notches });
+  }
   return {scrolled: p.selector ?? 'viewport', deltaX, deltaY};
 }
 
@@ -530,29 +876,20 @@ async function cmdResults(tabId, p) {
 // navigate fallback if the click is intercepted).
 async function cmdOpenResult(tabId, p) {
   const idx = Math.max(1, p.n || 1) - 1;
-  const info = await evaluate(
-    tabId,
-    `(() => {
-      const seen = new Set();
-      const uniq = [];
-      for (const a of Array.from(document.querySelectorAll('a'))) {
-        if (!a.querySelector('h3') || !/^https?:/.test(a.href) || seen.has(a.href)) continue;
-        seen.add(a.href); uniq.push(a);
-      }
-      const a = uniq[${idx}];
-      if (!a) return null;
-      a.scrollIntoView({ block: 'center' });
-      const r = a.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 12), href: a.href, title: (a.querySelector('h3') || {}).innerText || '' };
-    })()`,
-  );
+  const result = `(() => {
+    const seen = new Set();
+    const uniq = [];
+    for (const a of Array.from(document.querySelectorAll('a'))) {
+      if (!a.querySelector('h3') || !/^https?:/.test(a.href) || seen.has(a.href)) continue;
+      seen.add(a.href); uniq.push(a);
+    }
+    return uniq[${idx}] || null;
+  })()`;
+  const info = await evaluate(tabId, `((a) => a && { href: a.href, title: a.querySelector('h3').innerText || '' })(${result})`);
   if (!info) throw new Error('result_not_found');
 
-  await sleep(jitter(300, 900));
-  const opts = { x: info.x, y: info.y, button: 'left', clickCount: 1 };
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: info.x, y: info.y });
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...opts });
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...opts });
+  await sleep(jitter(300, 900)); // reading the results
+  await clickElement(tabId, `${result}.querySelector('h3')`);
 
   const deadline = Date.now() + (p.waitMs || 15000);
   let navigated = false;
@@ -587,23 +924,71 @@ async function cmdOpenResult(tabId, p) {
   return { opened: info.title, target: info.href, viaFallback: !navigated, page: snap };
 }
 
+// A mouse press on the tab a window is showing makes Chrome ask the desktop to
+// bring that window forward, which takes the keyboard away from whatever the
+// user is typing in. Hidden tabs never ask, so put a blank tab in front while
+// pressing. A window the user is already in needs nothing.
+async function unseen(tabId, work) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active || (await chrome.windows.get(tab.windowId)).focused) return work();
+  // Creating a tab as active asks for the window too; switching to it does not.
+  const cover = await chrome.tabs.create({ windowId: tab.windowId, url: "about:blank", active: false });
+  try {
+    await chrome.tabs.update(cover.id, { active: true });
+    return await work();
+  } finally {
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    await chrome.tabs.remove(cover.id).catch(() => {});
+  }
+}
+
+// A hidden tab does not draw on its own, and until it draws Chrome holds back
+// input already sent to it and never finishes a screenshot. A screencast keeps
+// it drawing. Its own frames can be out of date and are not used, hence the
+// smallest size.
+async function drawing(tabId, work) {
+  await cdp(tabId, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 });
+  try {
+    return await work();
+  } finally {
+    await cdp(tabId, "Page.stopScreencast").catch(unlessDropped);
+  }
+}
+
+// Input is handled on the tab's next redraw, so wait for one before reporting
+// the command done. The timer covers a page that never redraws, and a failure
+// means the input already navigated away from the page.
+async function landed(tabId, result) {
+  await evaluate(tabId, "new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(() => done(true))); setTimeout(done, 2000, false); })").catch(() => {});
+  return result;
+}
+
+const input = (command) => (tabId, p) => drawing(tabId, async () => landed(tabId, await command(tabId, p)));
+
 const HANDLERS = {
   navigate: cmdNavigate,
   waitText: cmdWaitText,
-  type: cmdType,
-  fill: cmdFill,
-  select: cmdSelect,
+  type: input(cmdType),
+  fill: input(cmdFill),
+  select: input(cmdSelect),
   focus: cmdFocus,
-  key: cmdKey,
-  click: cmdClick,
-  upload: cmdUpload,
-  scroll: cmdScroll,
+  key: input(cmdKey),
+  click: (tabId, p) => unseen(tabId, () => input(cmdClick)(tabId, p)),
+  upload: (tabId, p) => unseen(tabId, () => input(cmdUpload)(tabId, p)),
+  scroll: input(cmdScroll),
   snapshot: cmdSnapshot,
   results: cmdResults,
-  openResult: cmdOpenResult,
-  screenshot: cmdScreenshot,
+  openResult: (tabId, p) => unseen(tabId, () => input(cmdOpenResult)(tabId, p)),
+  screenshot: (tabId) => drawing(tabId, () => cmdScreenshot(tabId)),
   eval: cmdEval,
 };
+
+const DROPPED = /Detached while handling command|Debugger is not attached|Cannot access a chrome-extension:\/\/ URL/i;
+// For cleanup after a command: a dropped debugger has nothing left to undo, and
+// its error must not turn a click that landed into a failure.
+const unlessDropped = (err) => { if (!DROPPED.test(err.message)) throw err; };
+const repeatable = (cmd, params) =>
+  ['fill', 'snapshot', 'screenshot', 'waitText'].includes(cmd) || (cmd === 'type' && params.clearFirst === true);
 
 async function dispatch(cmd, params = {}, session = "shared") {
   // Session lifecycle from the bridge: an agent ended, or the bridge lists the
@@ -631,8 +1016,22 @@ async function dispatch(cmd, params = {}, session = "shared") {
   if (!h) throw new Error("unknown_command:" + cmd);
   const tabId = await tabFor(session);
   if (dialogs.has(tabId)) throw dialogBlockedError(dialogs.get(tabId));
-  await attach(tabId);
-  return failOnDialog(tabId, () => h(tabId, params));
+  const run = async () => {
+    await attach(tabId);
+    return failOnDialog(tabId, () => h(tabId, params));
+  };
+  // A popup another extension opens mid-command makes Chromium drop the
+  // debugger. The guard removes it on reattach. A password manager can open more
+  // than one (a button, then a list), so allow for two. Only commands that are
+  // safe to run again are repeated: a click or key press may already have landed.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err) {
+      if (attempt === 3 || !DROPPED.test(err.message) || !repeatable(cmd, params)) throw err;
+      attached.delete(tabId);
+    }
+  }
 }
 
 // ---------- bridge connection ----------
